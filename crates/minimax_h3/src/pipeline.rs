@@ -27,6 +27,9 @@ pub const FPS: f32 = 24.0;
 /// to the DiT as a condition.
 pub const CONDITION_KEEP: f32 = 0.999;
 
+/// DiT blocks that stay on the card while the app makes room for another app, such as a game.
+const RESPECT_BLOCKS: usize = 2;
+
 pub struct Request<'a> {
     pub prompt: &'a str,
     pub width: usize,
@@ -157,8 +160,12 @@ impl Engine {
                 tell(Phase::Loading("the model", p))
             })?);
         }
+        let device = self.device.clone();
         let dit = self.dit_model.as_mut().expect("loaded above");
-        dit.wake()?;
+        // Another app may need the card: then fewer blocks stay on it, and `adapt` keeps more free.
+        let respect_limit = || if krea2::stack::respecting() { RESPECT_BLOCKS } else { usize::MAX };
+        dit.blocks().set_limit(respect_limit());
+        dit.blocks().set_resident(self.resident);
 
         // 4. one PyTorch-compatible noise stream over video, then audio
         let v_shape = (1usize, 24usize, latent_t, lat_h, lat_w);
@@ -192,10 +199,28 @@ impl Engine {
                 seed: req.seed,
                 visual_cond_noise_aug: CONDITION_KEEP,
             };
-            let out = dit.forward(&input)?;
+            // `wake` brings the blocks that `adapt` added. If the card is full, half the blocks
+            // stay on it and the step is tried again, as the picture models do.
+            let out = loop {
+                match dit.wake().and_then(|()| dit.forward(&input)) {
+                    Ok(out) => break out,
+                    Err(e) if krea2::pipeline::is_full(&e) && dit.blocks().resident() > 0 => {
+                        let half = dit.blocks().resident() / 2;
+                        krea2::laps::note(format!("the GPU was full with {} blocks: again with half", dit.blocks().resident()));
+                        dit.blocks().set_resident(half);
+                        device.synchronize()?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             x_v = euler_step(&x_v, &out.video, sigma, sigma_next)?;
             x_a = euler_step(&x_a, &out.audio, sigma_a, sigma_a_next)?;
             tell(Phase::Step { done: k + 1, of: req.steps });
+            if k + 1 < req.steps {
+                // Another app may have opened or closed meanwhile, as `tell` has seen.
+                dit.blocks().set_limit(respect_limit());
+                dit.blocks().adapt(false)?;
+            }
         }
         dit.sleep()?;
         if stopped_early {

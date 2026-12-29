@@ -23,6 +23,7 @@ use crate::quips;
 use crate::batch::{self, Batch};
 use crate::refmod_panel::{Act, RefModPanel};
 use crate::refmods::{self, RefMod};
+use crate::respect;
 use crate::sizes::{self, Size};
 use crate::store::{self, AttentionMode, BackendChoice, Length, Settings};
 use crate::studio::{self, Studio};
@@ -124,6 +125,7 @@ enum Page {
     Task,
     Styles,
     Lists,
+    Others,
     About,
 }
 
@@ -322,6 +324,8 @@ pub struct App {
     search: Option<(egui::Id, String)>,
     pub show_settings: bool,
     page: Page,
+    /// The program name being typed in Settings, Other apps.
+    apps_entry: String,
     pub downloads: Downloads,
     pub update: Update,
     /// Generate was pressed before the models were found.
@@ -427,6 +431,7 @@ impl App {
             search: None,
             show_settings: false,
             page: Page::Folders,
+            apps_entry: String::new(),
             lists: Lists::load(store::home().join("user/lists")),
             drawn: None,
             pose: None,
@@ -442,6 +447,7 @@ impl App {
             generated_pick: None,
             video_sized: false,
         };
+        app.worker.respect(app.settings.respects(), app.settings.respect_apps.clone());
         app.look();
         app.worker.start_job(Job::ProbeBackend(app.settings.backend));
         #[cfg(debug_assertions)]
@@ -1067,6 +1073,7 @@ impl App {
 
     pub fn save_settings(&mut self) {
         self.notice = self.tasks.save().and_then(|_| self.settings.save()).err();
+        self.worker.respect(self.settings.respects(), self.settings.respect_apps.clone());
     }
 
     /// The button was pressed, so it may be someone new. Not for a prompt that is used as
@@ -3240,6 +3247,92 @@ impl App {
         });
     }
 
+    /// Settings, Other apps: making room on the graphics card while a listed app is open.
+    fn other_apps_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label("Sharing the graphics card");
+        ui.label(theme::muted("While an app from the list below is open, Artmancer keeps about 4 GB of graphics memory free and holds fewer of its model's blocks on the card. The other app keeps its memory, and the graphics card is less busy with Artmancer. Pictures and videos take longer meanwhile."));
+        ui.add_space(8.0);
+        let mut on = self.settings.respects();
+        let r = switch(ui, &mut on, true, "Respect other apps", "").on_hover_text("On from the start. Switch it off to let Artmancer use the graphics card fully even while a listed app is open");
+        if r.changed() {
+            self.settings.respect_others = Some(on);
+            self.save_settings();
+        }
+        ui.label(theme::muted("On until switched off. Nothing on the list is ever closed; Artmancer only uses less of the graphics card."));
+        ui.add_space(12.0);
+        ui.label(RichText::new("Apps to make room for").font(FontId::proportional(16.0)).color(theme::YELLOW));
+        let mut changed = false;
+        if self.settings.respect_apps.is_empty() {
+            ui.label(theme::muted("None yet. Add one below, or pick one that is open now."));
+        }
+        let mut remove = None;
+        for (i, app) in self.settings.respect_apps.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(app.as_str());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, "Take it off the list", &icons::CLOSE).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.settings.respect_apps.remove(i);
+            changed = true;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let field = egui::TextEdit::singleline(&mut self.apps_entry)
+                .hint_text("dota2.exe")
+                .desired_width(220.0)
+                .margin(Margin::symmetric(10, 6))
+                .background_color(theme::CANVAS);
+            let r = ui.add(field).on_hover_text("The name of the program, such as dota2.exe. The name is enough, without .exe");
+            let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let add = ui.add_enabled(!self.apps_entry.trim().is_empty(), egui::Button::new("Add"));
+            if (add.clicked() || entered) && respect::add(&mut self.settings.respect_apps, &self.apps_entry) {
+                self.apps_entry.clear();
+                changed = true;
+            }
+        });
+        let open = respect::open_windows();
+        if !open.is_empty() {
+            let button = ui.scope(|ui| {
+                ui.set_max_width(320.0);
+                dropdown(ui, "Add an app that is open now…", theme::TEXT)
+            });
+            egui::Popup::menu(&button.inner).align(egui::RectAlign::BOTTOM_START).gap(6.0).show(|ui| {
+                ui.set_width(380.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (exe, title) in &open {
+                    let already = self.settings.respect_apps.iter().any(|a| respect::matches(a, exe));
+                    let r = choice_row(ui, title.as_str(), exe.as_str(), already);
+                    if r.clicked() && !already {
+                        changed |= respect::add(&mut self.settings.respect_apps, exe.as_str());
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if changed {
+            self.save_settings();
+        }
+        if self.settings.respects() && !self.settings.respect_apps.is_empty() {
+            ui.add_space(8.0);
+            match self.worker.respected_now() {
+                Some(app) => drop(ui.label(RichText::new(format!("In use now: {app}. Using less graphics memory.")).color(theme::YELLOW))),
+                None => drop(ui.label(theme::muted("None of these apps is open now."))),
+            }
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(700));
+        ui.add_space(8.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Done").clicked() {
+                ui.close();
+            }
+        });
+    }
+
     /// Where more styles come from.
     fn style_settings(&mut self, ui: &mut egui::Ui) {
         ui.label("The Styles tab can also show Krea's moodboards, more than 3,500 looks with example images.");
@@ -3329,7 +3422,7 @@ impl App {
                 None => {}
             }
             ui.horizontal(|ui| {
-                for (page, name) in [(Page::Folders, "Folders"), (Page::Downloads, "Downloads"), (Page::Task, "Enhance prompt"), (Page::Styles, "Styles"), (Page::Lists, "Lists"), (Page::About, "About")] {
+                for (page, name) in [(Page::Folders, "Folders"), (Page::Downloads, "Downloads"), (Page::Task, "Enhance prompt"), (Page::Styles, "Styles"), (Page::Lists, "Lists"), (Page::Others, "Other apps"), (Page::About, "About")] {
                     if ui.add(egui::Button::new(name).selected(self.page == page)).clicked() {
                         self.page = page;
                     }
@@ -3342,6 +3435,7 @@ impl App {
                 Page::Task => return self.task_settings(ui),
                 Page::Styles => return self.style_settings(ui),
                 Page::Lists => return self.list_editor.show(ui, &mut self.lists),
+                Page::Others => return self.other_apps_settings(ui),
                 Page::About => {
                     let mut quips = !self.settings.serious;
                     let mut glass = !self.settings.solid;

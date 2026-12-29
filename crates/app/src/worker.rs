@@ -25,6 +25,7 @@ use crate::gallery;
 use crate::mask::{Painted, Patch};
 use crate::models::{self, Family, Found, Known, Part};
 use crate::refmods::{self, Album, Latent};
+use crate::respect;
 use crate::sizes::{self, Size};
 use crate::store::{self, log, AttentionMode, BackendChoice};
 use crate::words;
@@ -198,6 +199,8 @@ pub struct Worker {
     /// The number of the newest search. Older ones stop when they see it.
     search: Arc<AtomicUsize>,
     known: Arc<Mutex<Known>>,
+    /// The apps to make room for on the graphics card while one of them is open.
+    watch: respect::Watch,
 }
 
 impl Worker {
@@ -205,10 +208,16 @@ impl Worker {
         let (orders, inbox) = channel();
         let (out, news) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let watch = respect::Watch::default();
         let (stopped, tell_out, tell_ctx) = (stop.clone(), out.clone(), ctx.clone());
+        let (tell_watch, job_watch) = (watch.clone(), watch.clone());
         log(&format!("Artmancer, {}", store::version()));
         std::thread::spawn(move || {
             let tell = |n: News| {
+                // Another app may have opened or closed since the last steps: look again.
+                if matches!(n, News::Progress(_) | News::Loading(..)) {
+                    tell_watch.sync();
+                }
                 let _ = tell_out.send(n);
                 tell_ctx.request_repaint();
             };
@@ -221,9 +230,18 @@ impl Worker {
             let mut read: Option<ReadPrompt> = None;
             let mut upscaler = Upscaling::default();
             for job in inbox {
-                let (made, what) = match job {
-                    Job::Picture(order) => (make(&mut model, &mut upscaler, read.take(), *order, &stopped, &tell), "The image could not be made"),
-                    Job::Video(order) => (make_video(&mut model, *order, &stopped, &tell), "The video could not be made"),
+                job_watch.sync();
+                let (made, what, hint) = match job {
+                    Job::Picture(order) => (
+                        make(&mut model, &mut upscaler, read.take(), *order, &stopped, &tell),
+                        "The image could not be made",
+                        "Make the image smaller, such as 832 x 1248, and larger afterwards with Upscale. Reference images and RefMods need memory too.",
+                    ),
+                    Job::Video(order) => (
+                        make_video(&mut model, *order, &stopped, &tell),
+                        "The video could not be made",
+                        "Close the app that is using the graphics card, or add it under Settings, Other apps. A smaller size or fewer steps need less memory too.",
+                    ),
                     Job::Enhance { text_encoder, task, words, idea, avoid, more, reference, seed } => {
                         let mut write = || enhance(&text_encoder, &mut read, task.as_deref(), words, &idea, &avoid, &more, reference.clone(), seed, &stopped, &tell);
                         let mut made = write();
@@ -233,7 +251,7 @@ impl Worker {
                             tell(News::ModelLoaded(None));
                             made = write();
                         }
-                        (made, "Your prompt could not be enhanced")
+                        (made, "Your prompt could not be enhanced", "Close other apps that use the graphics card, or make the image smaller.")
                     }
                     Job::Upscale { picture, how, backend, attention_mode } => {
                         #[cfg(feature = "vulkan")]
@@ -242,7 +260,11 @@ impl Worker {
                             model = None;
                             tell(News::ModelLoaded(None));
                         }
-                        (enlarge(&mut upscaler, picture, &how, backend, attention_mode, &stopped, &tell), "The image could not be made larger")
+                        (
+                            enlarge(&mut upscaler, picture, &how, backend, attention_mode, &stopped, &tell),
+                            "The image could not be made larger",
+                            "Close other apps that use the graphics card, or make the image smaller.",
+                        )
                     }
                     Job::ProbeBackend(choice) => {
                         tell(News::Backend(probe_backend_status(choice)));
@@ -268,7 +290,7 @@ impl Worker {
                     krea2::laps::take_notes().iter().for_each(|n| log(&format!("         {n}")));
                     log(&format!("failed: {e}"));
                     if e.is_full() {
-                        News::Failed(format!("{what}: your graphics card ran out of memory. Make the image smaller, such as 832 x 1248, and larger afterwards with Upscale. Reference images and RefMods need memory too."))
+                        News::Failed(format!("{what}: your graphics card ran out of memory. {hint}"))
                     } else {
                         News::Failed(format!("{what}: {e}"))
                     }
@@ -276,7 +298,18 @@ impl Worker {
             }
         });
         let known = Arc::new(Mutex::new(store::known_models()));
-        Self { ctx, orders, out, news, stop, search: Arc::default(), known }
+        Self { ctx, orders, out, news, stop, search: Arc::default(), known, watch }
+    }
+
+    /// Which apps to make room for: while one of them is open, the worker leaves more
+    /// graphics memory free and keeps fewer model blocks on the card.
+    pub fn respect(&self, on: bool, apps: Vec<String>) {
+        self.watch.set(on, apps);
+    }
+
+    /// The respected app that is open now, if any.
+    pub fn respected_now(&self) -> Option<String> {
+        self.watch.current()
     }
 
     /// Looks for models on a thread of its own, instead of any earlier search.

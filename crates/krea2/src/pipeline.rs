@@ -130,7 +130,9 @@ pub struct Krea2 {
 /// `Stack::adapt` knows better.
 pub(crate) fn fitting(device: &Device, block: usize, pixels: usize) -> usize {
     let Some((free, _)) = gpu::memory(device) else { return usize::MAX };
-    let work = 2_500_000_000 + 1_000 * pixels;
+    // While another app is respected, the first guess already leaves its memory free.
+    let reserved = if crate::stack::respecting() { crate::stack::RESPECT_SPARE } else { 0 };
+    let work = 2_500_000_000 + 1_000 * pixels + reserved;
     free.saturating_sub(work) / block.max(1)
 }
 

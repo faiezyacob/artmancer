@@ -258,6 +258,11 @@ pub struct Settings {
     pub solid: bool,
     /// The app doesn't ask for a newer version when it starts.
     pub no_news: bool,
+    /// Makes room on the graphics card for the apps in `respect_apps` while one of them is
+    /// open. On until switched off.
+    pub respect_others: Option<bool>,
+    /// The program names, such as `dota2.exe`, of the apps to make room for.
+    pub respect_apps: Vec<String>,
     /// The version that somebody wants later, and on which day they said so.
     pub later: Option<(String, u64)>,
     /// The user's own instructions for it, before each had a file.
@@ -356,6 +361,11 @@ impl Settings {
 
     pub fn boosts(&self) -> bool {
         self.boost.unwrap_or(true)
+    }
+
+    /// Whether room is made on the graphics card for the listed apps while one of them is open.
+    pub fn respects(&self) -> bool {
+        self.respect_others.unwrap_or(true)
     }
 
     pub fn save(&self) -> Result<(), String> {

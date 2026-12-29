@@ -3,11 +3,34 @@
 //! turn.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use candle_core::{Device, Result, Tensor};
 
 use crate::gpu;
 use crate::laps::{lap, note};
+
+/// Graphics memory that stays free at the fullest moment of a step.
+pub const SPARE: usize = 1_000_000_000;
+/// Graphics memory that stays free when the app is making room for another app, such as a game.
+pub const RESPECT_SPARE: usize = 4_000_000_000;
+
+static RESPECT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app is making room for another app right now.
+pub fn respecting() -> bool {
+    RESPECT.load(Ordering::Relaxed)
+}
+
+/// Says whether another app is to be respected: from now on more memory stays free on the card.
+pub fn set_respect(on: bool) {
+    RESPECT.store(on, Ordering::Relaxed);
+}
+
+/// How much graphics memory the app leaves free.
+pub fn spare() -> usize {
+    if respecting() { RESPECT_SPARE } else { SPARE }
+}
 
 pub trait Block: Sized {
     fn to_device(&self, device: &Device) -> Result<Self>;
@@ -21,6 +44,8 @@ pub struct Stack<B> {
     /// Copies of the first ones on the card.
     awake: Vec<B>,
     resident: usize,
+    /// Most blocks that may stay on the card at once, whatever `adapt` finds room for.
+    limit: usize,
     device: Device,
     /// The least free memory seen on the card during the last step.
     lowest: Cell<Option<usize>>,
@@ -28,13 +53,22 @@ pub struct Stack<B> {
 
 impl<B: Block> Stack<B> {
     pub fn new(all: Vec<B>, resident: usize, device: &Device) -> Self {
-        Self { resident: resident.min(all.len()), all, awake: Vec::new(), device: device.clone(), lowest: Cell::new(None) }
+        let resident = resident.min(all.len());
+        Self { resident, all, awake: Vec::new(), limit: usize::MAX, device: device.clone(), lowest: Cell::new(None) }
     }
 
     /// How many blocks `wake` puts on the card.
     pub fn set_resident(&mut self, blocks: usize) {
-        self.resident = blocks.min(self.all.len());
+        self.resident = blocks.min(self.all.len()).min(self.limit);
         self.awake.truncate(self.resident);
+    }
+
+    /// Caps how many blocks stay on the card at once, also for a later `adapt`.
+    pub fn set_limit(&mut self, blocks: usize) {
+        self.limit = blocks;
+        if self.resident > blocks {
+            self.set_resident(blocks);
+        }
     }
 
     pub fn resident(&self) -> usize {
@@ -61,16 +95,16 @@ impl<B: Block> Stack<B> {
     /// in its place, which is many times slower.
     /// `ignore` leaves all as it is, after a step that was not like the others.
     pub fn adapt(&mut self, ignore: bool) -> Result<()> {
-        const SPARE: usize = 1_000_000_000;
+        let spare = spare();
         let (Some(free), size) = (self.lowest.take(), self.block_size().max(1)) else { return Ok(()) };
         if ignore {
             return Ok(());
         }
         let before = self.resident;
-        if free < SPARE {
-            self.set_resident(before.saturating_sub((SPARE - free).div_ceil(size)));
+        if free < spare {
+            self.set_resident(before.saturating_sub((spare - free).div_ceil(size)));
         } else {
-            self.set_resident(before + (free - SPARE) / size);
+            self.set_resident((before + (free - spare) / size).min(self.limit));
         }
         if self.resident != before {
             note(format!("{:.1} GB was free at the fullest moment: {before} blocks on the GPU, now {}", free as f64 / 1e9, self.resident));
