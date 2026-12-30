@@ -206,6 +206,18 @@ impl Trigger {
     }
 }
 
+/// The preview pane in a window of its own, as the first size it opens at.
+#[derive(Clone, Copy)]
+struct Popout {
+    size: egui::Vec2,
+}
+
+enum VideoState {
+    Active,
+    Loading,
+    None,
+}
+
 pub struct App {
     /// The picture that is being made, as far as it is.
     preview: Option<egui::TextureHandle>,
@@ -221,6 +233,8 @@ pub struct App {
     gallery: Gallery,
     /// A finished picture, large, in front of everything else.
     viewer: Option<Viewer>,
+    /// The preview pane is open in its own window.
+    popout: Option<Popout>,
     painter: Option<Painter>,
     studio: Studio,
     /// The image that is being made comes from Studio.
@@ -368,6 +382,7 @@ impl App {
             custom: None,
             gallery: Gallery::new(&cc.egui_ctx, store::pictures()),
             viewer: None,
+            popout: None,
             painter: None,
             studio: Studio::default(),
             blending: false,
@@ -1683,8 +1698,132 @@ impl App {
     /// Takes the picture or the clip off the main screen.
     fn close_preview(&mut self) {
         self.video = None;
+        self.popout = None;
         self.gallery.shown = None;
         self.gallery.back = None;
+    }
+
+    /// Opens the preview pane in a window of its own, sized to the picture's shape.
+    fn open_popout(&mut self, ctx: &egui::Context, shape: egui::Vec2) {
+        let screen = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::Vec2::new(1280.0, 720.0));
+        let most = egui::Vec2::new((screen.x * 0.6).clamp(420.0, 960.0), (screen.y * 0.7).clamp(300.0, 760.0));
+        let shape = egui::Vec2::new(shape.x.max(1.0), shape.y.max(1.0));
+        let size = shape * (most.x / shape.x).min(most.y / shape.y);
+        self.popout = Some(Popout { size });
+    }
+
+    /// The first frame of a clip while its video file is still being read.
+    fn loading_clip(&mut self, ui: &mut egui::Ui, area: Rect, i: usize) {
+        self.gallery.want_full(i);
+        let texture = self.gallery.pictures[i].full.clone();
+        let size = self.gallery.pictures[i].size;
+        let rect = match &texture {
+            Some(t) => fit(t.resolution_vec2(), area),
+            None => fit(size.map_or(Vec2::new(16.0, 9.0), |s| Vec2::new(s.w as f32, s.h as f32)), area),
+        };
+        match &texture {
+            Some(t) => egui::Image::from_texture(t).paint_at(ui, rect),
+            None => {
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            }
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading the clip…", FontId::proportional(16.0), theme::YELLOW);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// A clip for the picture shown, if it has one: made this run, or read back from disk.
+    fn shown_video_state(&mut self, ctx: &egui::Context) -> VideoState {
+        if self.shown_video() {
+            return VideoState::Active;
+        }
+        let Some(i) = self.gallery.shown else { return VideoState::None };
+        let file = self.gallery.pictures[i].file.clone();
+        if let Some(clip) = file.as_ref().and_then(|f| self.videos.get(f).cloned()) {
+            let mp4 = file.as_ref().map(|p| p.with_extension("mp4"));
+            self.video = Some(self.clip_player(file, mp4, clip));
+            return VideoState::Active;
+        }
+        if let Some(png) = file.filter(|f| video::has_file(f)) {
+            if let Some(clip) = self.take_saved_clip(ctx, &png) {
+                self.video = Some(self.clip_player(Some(png.clone()), Some(png.with_extension("mp4")), clip));
+                return VideoState::Active;
+            }
+            if self.video_load.as_ref().is_some_and(|(path, _)| *path == png) {
+                self.video = None;
+                return VideoState::Loading;
+            }
+        }
+        self.video = None;
+        VideoState::None
+    }
+
+    /// Draws the preview in its own window, or closes it when told to. Returns whether it closed.
+    fn popout_window(&mut self, ctx: &egui::Context) -> bool {
+        let Some(popout) = self.popout else { return false };
+        if !matches!(self.stage, Stage::Idle) || self.settings.studio || (self.gallery.shown.is_none() && self.video.is_none()) {
+            self.popout = None;
+            return true;
+        }
+        static ICON: std::sync::OnceLock<std::sync::Arc<egui::IconData>> = std::sync::OnceLock::new();
+        let icon = ICON
+            .get_or_init(|| std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png")).expect("our own file")))
+            .clone();
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Artmancer Preview")
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_inner_size(popout.size)
+            .with_min_inner_size(egui::Vec2::new(320.0, 240.0))
+            .with_icon(icon);
+        let id = egui::ViewportId::from_hash_of("artmancer-preview");
+        let mut closed = false;
+        ctx.show_viewport_immediate(id, builder, |ui, _| {
+            let child = ui.ctx().clone();
+            let full = ui.max_rect();
+            ui.painter().rect_filled(full, 0.0, theme::CANVAS);
+            if child.input(|i| i.viewport().close_requested()) || child.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                closed = true;
+            }
+            if !closed {
+                match self.shown_video_state(&child) {
+                    VideoState::Active => self.video_area(ui, full, true),
+                    VideoState::Loading => {
+                        if let Some(i) = self.gallery.shown {
+                            self.loading_clip(ui, full, i);
+                        }
+                    }
+                    VideoState::None => self.popout_picture(ui, full),
+                }
+                // Our own close button, also for backends without a native frame.
+                let close = Rect::from_min_size(Pos2::new(full.right() - 44.0, full.top() + 10.0), Vec2::splat(34.0));
+                ui.scope_builder(UiBuilder::new().max_rect(close), |ui| {
+                    ui.painter().rect_filled(close, 0.0, Color32::from_black_alpha(140));
+                    if icon_button(ui, "Bring the preview back (Esc)", &icons::CLOSE).clicked() {
+                        closed = true;
+                    }
+                });
+            }
+            if closed {
+                child.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        if closed {
+            self.popout = None;
+        }
+        closed
+    }
+
+    fn popout_picture(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let Some(i) = self.gallery.shown else { return };
+        self.gallery.want_full(i);
+        let picture = &self.gallery.pictures[i];
+        let Some(texture) = picture.full.as_ref().or(picture.small.as_ref()) else {
+            ui.centered_and_justified(|ui| if picture.broken { ui.label("This image can't be read.") } else { ui.spinner() });
+            return;
+        };
+        let shape = picture.size.map_or(texture.resolution_vec2(), |s| Vec2::new(s.w as f32, s.h as f32));
+        let rect = fit(shape, area);
+        egui::Image::from_texture(texture).paint_at(ui, rect);
     }
 
     /// The loudness video clips play at, from 0 to 1, as the user left it.
@@ -1748,7 +1887,7 @@ impl App {
     }
 
     /// The player in the place of the picture: the clip, with play and pause and what belongs to it.
-    fn video_area(&mut self, ui: &mut egui::Ui, area: Rect) {
+    fn video_area(&mut self, ui: &mut egui::Ui, area: Rect, popout: bool) {
         let ctx = ui.ctx().clone();
         let Some(mut player) = self.video.take() else { return };
         self.video_drawn = true;
@@ -1797,48 +1936,51 @@ impl App {
         let width = rect.width().max(400.0).min(area.width());
         let left = (rect.center().x - width / 2.0).min(area.right() - width).max(area.left());
         let row = Rect::from_min_size(Pos2::new(left, rect.bottom() + 10.0), Vec2::new(width, 36.0));
-        let (mut about, mut remove, mut reveal, mut shut) = (false, false, false, false);
-        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.label(format!("{} × {}", clip.width, clip.height));
-            ui.label(theme::muted(format!("{:.1} s · {} frames", clip.count as f32 / minimax_h3::pipeline::FPS, clip.count)));
-            if clip.sound {
-                ui.label(theme::muted("with sound")).on_hover_text("Plays with the clip, and is saved in the video file");
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                remove |= icon_button(ui, DELETE, &icons::TRASH).clicked();
-                shut |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
-                about |= at.is_some() && icon_button(ui, INFO, &icons::INFO).clicked();
-                if !prompt.is_empty() {
-                    copy_button(ui, "Copy the prompt", &prompt);
+        let (mut about, mut remove, mut reveal, mut shut, mut into_window) = (false, false, false, false, false);
+        if !popout {
+            ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.label(format!("{} × {}", clip.width, clip.height));
+                ui.label(theme::muted(format!("{:.1} s · {} frames", clip.count as f32 / minimax_h3::pipeline::FPS, clip.count)));
+                if clip.sound {
+                    ui.label(theme::muted("with sound")).on_hover_text("Plays with the clip, and is saved in the video file");
                 }
-                reveal |= icon_button(ui, "Shows the video file in its folder", &icons::FOLDER).clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    remove |= icon_button(ui, DELETE, &icons::TRASH).clicked();
+                    shut |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
+                    into_window |= icon_button(ui, "Pop out the preview into its own window", &icons::POPOUT).clicked();
+                    about |= at.is_some() && icon_button(ui, INFO, &icons::INFO).clicked();
+                    if !prompt.is_empty() {
+                        copy_button(ui, "Copy the prompt", &prompt);
+                    }
+                    reveal |= icon_button(ui, "Shows the video file in its folder", &icons::FOLDER).clicked();
+                });
             });
-        });
-        if shut {
-            self.close_preview();
-            return;
-        }
-        if reveal {
-            let folder = player.mp4.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(store::pictures);
-            self.notice = open_folder(&folder).err();
-        }
-        if about {
-            if let Some(i) = at {
-                self.tell_about(i);
+            if shut {
+                self.close_preview();
+                return;
             }
-        }
-        if remove {
-            if let Some(i) = at {
-                self.notice = self.throw_away_picture(i);
-            } else if let Some(mp4) = &player.mp4 {
-                let _ = trash::delete(mp4);
+            if reveal {
+                let folder = player.mp4.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(store::pictures);
+                self.notice = open_folder(&folder).err();
             }
-            if let Some(png) = &player.png {
-                self.videos.remove(png);
+            if about {
+                if let Some(i) = at {
+                    self.tell_about(i);
+                }
             }
-            self.video = None;
-            return;
+            if remove {
+                if let Some(i) = at {
+                    self.notice = self.throw_away_picture(i);
+                } else if let Some(mp4) = &player.mp4 {
+                    let _ = trash::delete(mp4);
+                }
+                if let Some(png) = &player.png {
+                    self.videos.remove(png);
+                }
+                self.video = None;
+                return;
+            }
         }
         let before = (player.volume, player.muted);
         if let Some(share) = seek {
@@ -1860,6 +2002,9 @@ impl App {
             self.save_settings();
         }
         self.video = Some(player);
+        if into_window {
+            self.open_popout(&ctx, Vec2::new(clip.width as f32, clip.height as f32));
+        }
     }
 
     /// Moves the picture at `i` to the Recycle Bin, and the video file beside it when it is a
@@ -5910,6 +6055,13 @@ impl App {
         let held = self.batch.held(&self.gallery).filter(|_| !matches!(self.stage, Stage::Idle));
         match (&self.stage, self.gallery.shown) {
             _ if self.gallery.open => self.gallery(ui),
+            _ if self.popout.is_some() && matches!(self.stage, Stage::Idle) => {
+                ui.painter().text(area.center() - Vec2::new(0.0, 24.0), Align2::CENTER_CENTER, "Preview is open in its own window", FontId::proportional(16.0), theme::MUTED);
+                let rect = Rect::from_center_size(area.center() + Vec2::new(0.0, 18.0), Vec2::new(170.0, 36.0));
+                if ui.put(rect, egui::Button::new("Bring it back")).on_hover_text("Close the preview window and show it here again").clicked() {
+                    self.popout = None;
+                }
+            }
             _ if held.is_some() => {
                 let i = held.expect("asked above");
                 self.gallery.want_full(i);
@@ -5924,7 +6076,7 @@ impl App {
                 let row = Rect::from_min_size(rect.left_bottom() + Vec2::new(0.0, 10.0), Vec2::new(area.right() - rect.left(), 36.0));
                 ui.painter().with_clip_rect(row).text(row.left_center(), Align2::LEFT_CENTER, self.batch.about_held(), FontId::proportional(14.5), theme::TEXT);
             }
-            (Stage::Idle | Stage::Writing, _) if self.shown_video() => self.video_area(ui, area),
+            (Stage::Idle | Stage::Writing, _) if self.shown_video() => self.video_area(ui, area, false),
             (Stage::Idle | Stage::Writing, None) => self.first_time(ui),
             (Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_), _) => {
                 let larger = matches!(self.stage, Stage::Upscaling(_) | Stage::Loading("the upscaler", _));
@@ -5957,52 +6109,27 @@ impl App {
                 p.text(under, Align2::LEFT_CENTER, below, FontId::proportional(14.5), theme::TEXT);
             }
             (Stage::Idle | Stage::Writing, Some(i)) => {
-                if let Some(clip) = self.gallery.pictures[i].file.as_ref().and_then(|f| self.videos.get(f).cloned()) {
-                    let png = self.gallery.pictures[i].file.clone();
-                    let player = self.clip_player(png.clone(), png.map(|p| p.with_extension("mp4")), clip);
-                    self.video = Some(player);
-                    self.video_area(ui, area);
-                    return;
-                }
-                if let Some(png) = self.gallery.pictures[i].file.clone().filter(|f| video::has_file(f)) {
-                    // A clip saved earlier: read it back from the video file beside its picture.
-                    if let Some(clip) = self.take_saved_clip(ui.ctx(), &png) {
-                        let player = self.clip_player(Some(png.clone()), Some(png.with_extension("mp4")), clip);
-                        self.video = Some(player);
-                        self.video_area(ui, area);
+                match self.shown_video_state(ui.ctx()) {
+                    VideoState::Active => {
+                        self.video_area(ui, area, false);
                         return;
                     }
-                    if self.video_load.as_ref().is_some_and(|(path, _)| *path == png) {
-                        // On its way: the first frame stands there meanwhile.
-                        self.video = None;
-                        self.gallery.want_full(i);
-                        let texture = self.gallery.pictures[i].full.clone();
-                        let size = self.gallery.pictures[i].size;
-                        let rect = match &texture {
-                            Some(t) => fit(t.resolution_vec2(), area),
-                            None => fit(size.map_or(Vec2::new(16.0, 9.0), |s| Vec2::new(s.w as f32, s.h as f32)), area),
-                        };
-                        match &texture {
-                            Some(t) => egui::Image::from_texture(t).paint_at(ui, rect),
-                            None => {
-                                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
-                            }
-                        }
-                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading the clip…", FontId::proportional(16.0), theme::YELLOW);
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    VideoState::Loading => {
+                        self.loading_clip(ui, area, i);
                         return;
                     }
+                    VideoState::None => {}
                 }
-                self.video = None;
                 self.gallery.want_full(i);
-                let (mut save, mut copy, mut again, mut play, mut reuse, mut refer, mut part, mut join, mut about, mut away, mut larger, mut close) = (false, false, false, false, false, false, false, false, false, false, None, false);
+                let (mut save, mut copy, mut again, mut play, mut reuse, mut refer, mut part, mut join, mut about, mut away, mut larger, mut close, mut into_window) = (false, false, false, false, false, false, false, false, false, false, None, false, false);
                 let how = self.upscale_by(self.times()).filter(|_| matches!(self.stage, Stage::Idle));
                 let picture = &self.gallery.pictures[i];
                 let Some(texture) = &picture.full else {
                     ui.centered_and_justified(|ui| if picture.broken { ui.label("This image can't be read.") } else { ui.spinner() });
                     return;
                 };
-                let rect = fit(texture.resolution_vec2(), area);
+                let shape = picture.size.map_or(texture.resolution_vec2(), |s| Vec2::new(s.w as f32, s.h as f32));
+                let rect = fit(shape, area);
                 egui::Image::from_texture(texture).paint_at(ui, rect);
                 let whole = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
                 let mut view = whole.double_clicked();
@@ -6061,6 +6188,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             away |= icon_button(ui, DELETE, &icons::TRASH).clicked();
                             close |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
+                            into_window |= icon_button(ui, "Pop out the preview into its own window", &icons::POPOUT).clicked();
                             if !picture.prompt.is_empty() {
                                 copy_button(ui, "Copy the prompt", &picture.prompt);
                             }
@@ -6085,6 +6213,10 @@ impl App {
                 }
                 if let (true, Some(size), Stage::Idle) = (view, picture.size, &self.stage) {
                     self.viewer = Some(Viewer::new(ui.ctx(), size, texture.clone(), picture.file.clone(), picture.before.clone()));
+                    return;
+                }
+                if into_window {
+                    self.open_popout(ui.ctx(), shape);
                     return;
                 }
                 if let (Some(how), Some(file)) = (larger, picture.file.clone()) {
@@ -6821,6 +6953,7 @@ impl eframe::App for App {
         picture_of_itself(ui.ctx());
         self.listen(ui.ctx());
         self.video_drawn = false;
+        self.popout_window(ui.ctx());
         // Character and RefMods are hidden for video: close their panels if one was open.
         if self.video() && matches!(self.drawer, Some(Drawer::Character | Drawer::RefMods)) {
             self.drawer = None;
@@ -6984,14 +7117,19 @@ impl App {
     /// frame: in another view such as Studio, the gallery or a running job, or under a
     /// window in front of it. It stays where it stopped, ready for Play.
     fn stop_hidden_video(&mut self) {
-        let hidden = !self.video_drawn
-            || self.show_settings
-            || self.gallery.open
-            || self.viewer.is_some()
-            || self.info.is_some()
-            || self.painter.is_some()
-            || self.generated_pick.is_some()
-            || self.settings.studio;
+        // When the preview is in a window of its own, only that window decides whether it is seen.
+        let hidden = if self.popout.is_some() {
+            !self.video_drawn
+        } else {
+            !self.video_drawn
+                || self.show_settings
+                || self.gallery.open
+                || self.viewer.is_some()
+                || self.info.is_some()
+                || self.painter.is_some()
+                || self.generated_pick.is_some()
+                || self.settings.studio
+        };
         if hidden {
             if let Some(player) = &mut self.video {
                 player.pause();
