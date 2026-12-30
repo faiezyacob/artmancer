@@ -206,6 +206,9 @@ impl Trigger {
     }
 }
 
+/// The line below a picture or clip, for its details and buttons.
+const PREVIEW_ROW: f32 = 52.0;
+
 /// The preview pane in a window of its own, as the first size it opens at.
 #[derive(Clone, Copy)]
 struct Popout {
@@ -1706,10 +1709,10 @@ impl App {
     /// Opens the preview pane in a window of its own, sized to the picture's shape.
     fn open_popout(&mut self, ctx: &egui::Context, shape: egui::Vec2) {
         let screen = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::Vec2::new(1280.0, 720.0));
-        let most = egui::Vec2::new((screen.x * 0.6).clamp(420.0, 960.0), (screen.y * 0.7).clamp(300.0, 760.0));
+        let most = egui::Vec2::new((screen.x * 0.6).clamp(420.0, 960.0), (screen.y * 0.7).clamp(352.0, 812.0));
         let shape = egui::Vec2::new(shape.x.max(1.0), shape.y.max(1.0));
-        let size = shape * (most.x / shape.x).min(most.y / shape.y);
-        self.popout = Some(Popout { size });
+        let media = shape * (most.x / shape.x).min((most.y - PREVIEW_ROW) / shape.y);
+        self.popout = Some(Popout { size: egui::Vec2::new(media.x, media.y + PREVIEW_ROW) });
     }
 
     /// The shape of what the preview pane shows now: the clip, the shown picture, or the
@@ -1824,16 +1827,17 @@ impl App {
                 closed = true;
             }
             if !closed {
+                let media = Rect::from_min_max(full.min, Pos2::new(full.right(), (full.bottom() - PREVIEW_ROW).max(full.top())));
                 match self.stage {
                     Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_) => self.working_area(ui, full),
                     _ => match self.shown_video_state(&child) {
-                        VideoState::Active => self.video_area(ui, full, true),
+                        VideoState::Active => self.video_area(ui, media, true),
                         VideoState::Loading => {
                             if let Some(i) = self.gallery.shown {
-                                self.loading_clip(ui, full, i);
+                                self.loading_clip(ui, media, i);
                             }
                         }
-                        VideoState::None => self.popout_picture(ui, full),
+                        VideoState::None => self.popout_picture(ui, media),
                     },
                 }
                 // The same square bullets as the main app, to change to another picture or clip.
@@ -1895,14 +1899,86 @@ impl App {
     fn popout_picture(&mut self, ui: &mut egui::Ui, area: Rect) {
         let Some(i) = self.gallery.shown else { return };
         self.gallery.want_full(i);
-        let picture = &self.gallery.pictures[i];
-        let Some(texture) = picture.full.as_ref().or(picture.small.as_ref()) else {
-            ui.centered_and_justified(|ui| if picture.broken { ui.label("This image can't be read.") } else { ui.spinner() });
+        let (mut save, mut view, mut about, mut away, mut shut) = (false, false, false, false, false);
+        {
+            let picture = &self.gallery.pictures[i];
+            let Some(texture) = picture.full.as_ref().or(picture.small.as_ref()) else {
+                ui.centered_and_justified(|ui| if picture.broken { ui.label("This image can't be read.") } else { ui.spinner() });
+                return;
+            };
+            let shape = picture.size.map_or(texture.resolution_vec2(), |s| Vec2::new(s.w as f32, s.h as f32));
+            let rect = fit(shape, area);
+            egui::Image::from_texture(texture).paint_at(ui, rect);
+            let width = rect.width().max(400.0).min(area.width());
+            let left = (rect.center().x - width / 2.0).min(area.right() - width).max(area.left());
+            let row = Rect::from_min_size(Pos2::new(left, rect.bottom() + 10.0), Vec2::new(width, 36.0));
+            ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+                let size = picture.size.map_or(String::new(), |s| format!("{} × {}", s.w, s.h));
+                if let Some(seed) = picture.seed {
+                    let sign = seed_label(ui, seed);
+                    let mut about_text = format!("{size}. The same seed always has the same sign.\nClick to copy the seed.");
+                    if let Some(f) = &picture.file {
+                        about_text += &format!("\nSaved as {}", f.display());
+                    }
+                    if sign.on_hover_text(about_text).clicked() {
+                        ui.ctx().copy_text(seed.to_string());
+                    }
+                } else {
+                    ui.label(size);
+                }
+                if let Some(took) = picture.took {
+                    let text = if took < 100 { format!("{took} s") } else { format!("{}:{:02} min", took / 60, took % 60) };
+                    ui.label(theme::muted(text)).on_hover_text("How long this image took, from Generate until it was there. The first one with a model also waits until that is loaded");
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut others = |ui: &mut egui::Ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        away |= icon_button(ui, DELETE, &icons::TRASH).clicked();
+                        shut |= icon_button(ui, "Bring the preview back to the main window", &icons::CLOSE).clicked();
+                        if !picture.prompt.is_empty() {
+                            copy_button(ui, "Copy the prompt", &picture.prompt);
+                        }
+                        about |= picture.file.is_some() && icon_button(ui, INFO, &icons::INFO).clicked();
+                    };
+                    if width < 500.0 {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        save |= icon_button(ui, "Save as", &icons::SAVE).clicked();
+                        view |= icon_button(ui, "Preview", &icons::PREVIEW).clicked();
+                        return others(ui);
+                    }
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    save |= action(ui, &icons::SAVE, "Save as", true).clicked();
+                    view |= action(ui, &icons::PREVIEW, "Preview", true).on_hover_text("Large, with zoom").clicked();
+                    others(ui);
+                });
+            });
+        }
+        if view {
+            if let (Some(size), Some(picture)) = (self.gallery.pictures[i].size, self.gallery.pictures.get(i)) {
+                if let Some(texture) = picture.full.clone() {
+                    self.viewer = Some(Viewer::new(ui.ctx(), size, texture, picture.file.clone(), picture.before.clone()));
+                }
+            }
+            self.popout = None;
             return;
-        };
-        let shape = picture.size.map_or(texture.resolution_vec2(), |s| Vec2::new(s.w as f32, s.h as f32));
-        let rect = fit(shape, area);
-        egui::Image::from_texture(texture).paint_at(ui, rect);
+        }
+        if shut {
+            self.popout = None;
+            return;
+        }
+        if away {
+            self.notice = self.throw_away_picture(i);
+            self.popout = None;
+            return;
+        }
+        if about {
+            self.tell_about(i);
+            self.popout = None;
+            return;
+        }
+        if save {
+            self.notice = self.take_out(ui.ctx(), i, false).err();
+        }
     }
 
     /// The loudness video clips play at, from 0 to 1, as the user left it.
@@ -2016,49 +2092,57 @@ impl App {
         let left = (rect.center().x - width / 2.0).min(area.right() - width).max(area.left());
         let row = Rect::from_min_size(Pos2::new(left, rect.bottom() + 10.0), Vec2::new(width, 36.0));
         let (mut about, mut remove, mut reveal, mut shut) = (false, false, false, false);
-        if !popout {
-            ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
-                ui.label(format!("{} × {}", clip.width, clip.height));
-                ui.label(theme::muted(format!("{:.1} s · {} frames", clip.count as f32 / minimax_h3::pipeline::FPS, clip.count)));
-                if clip.sound {
-                    ui.label(theme::muted("with sound")).on_hover_text("Plays with the clip, and is saved in the video file");
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.label(format!("{} × {}", clip.width, clip.height));
+            ui.label(theme::muted(format!("{:.1} s · {} frames", clip.count as f32 / minimax_h3::pipeline::FPS, clip.count)));
+            if clip.sound {
+                ui.label(theme::muted("with sound")).on_hover_text("Plays with the clip, and is saved in the video file");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                remove |= icon_button(ui, DELETE, &icons::TRASH).clicked();
+                let close_hint = if popout { "Bring the preview back to the main window" } else { CLOSE_PREVIEW };
+                shut |= icon_button(ui, close_hint, &icons::CLOSE).clicked();
+                about |= at.is_some() && icon_button(ui, INFO, &icons::INFO).clicked();
+                if !prompt.is_empty() {
+                    copy_button(ui, "Copy the prompt", &prompt);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    remove |= icon_button(ui, DELETE, &icons::TRASH).clicked();
-                    shut |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
-                    about |= at.is_some() && icon_button(ui, INFO, &icons::INFO).clicked();
-                    if !prompt.is_empty() {
-                        copy_button(ui, "Copy the prompt", &prompt);
-                    }
-                    reveal |= icon_button(ui, "Shows the video file in its folder", &icons::FOLDER).clicked();
-                });
+                reveal |= icon_button(ui, "Shows the video file in its folder", &icons::FOLDER).clicked();
             });
-            if shut {
+        });
+        if shut {
+            if popout {
+                self.video = Some(player);
+                self.popout = None;
+            } else {
                 self.close_preview();
-                return;
             }
-            if reveal {
-                let folder = player.mp4.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(store::pictures);
-                self.notice = open_folder(&folder).err();
-            }
-            if about {
-                if let Some(i) = at {
-                    self.tell_about(i);
+            return;
+        }
+        if reveal {
+            let folder = player.mp4.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(store::pictures);
+            self.notice = open_folder(&folder).err();
+        }
+        if about {
+            if let Some(i) = at {
+                if popout {
+                    self.popout = None;
                 }
+                self.tell_about(i);
             }
-            if remove {
-                if let Some(i) = at {
-                    self.notice = self.throw_away_picture(i);
-                } else if let Some(mp4) = &player.mp4 {
-                    let _ = trash::delete(mp4);
-                }
-                if let Some(png) = &player.png {
-                    self.videos.remove(png);
-                }
-                self.video = None;
-                return;
+        }
+        if remove {
+            if let Some(i) = at {
+                self.notice = self.throw_away_picture(i);
+            } else if let Some(mp4) = &player.mp4 {
+                let _ = trash::delete(mp4);
             }
+            if let Some(png) = &player.png {
+                self.videos.remove(png);
+            }
+            self.video = None;
+            self.popout = None;
+            return;
         }
         let before = (player.volume, player.muted);
         if let Some(share) = seek {
