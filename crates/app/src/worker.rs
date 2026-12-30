@@ -134,6 +134,8 @@ pub struct VideoOrder {
     pub height: usize,
     /// Frames asked for; the clip has the nearest 17k + 5 at or above it.
     pub frames: usize,
+    /// Total seconds of a LongTake video, made in 5-second clips; `None` makes one clip.
+    pub long_seconds: Option<u32>,
     pub steps: usize,
     pub seed: u64,
     /// The sound VAE, when it was found; without it the clip is silent.
@@ -1680,19 +1682,32 @@ fn upscale_frames(
 }
 
 fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, tell: &dyn Fn(News)) -> Result<News, BackendError> {
-    let VideoOrder { backend: backend_choice, attention_mode, files, prompt, width, height, frames, steps, seed, audio_vae, loras, first, last, upscale } = order;
+    let VideoOrder { backend: backend_choice, attention_mode, files, prompt, width, height, frames, long_seconds, steps, seed, audio_vae, loras, first, last, upscale } = order;
     let start = Instant::now();
     let time = |what: &str| log(&format!("{:7.1}s {what}", start.elapsed().as_secs_f32()));
-    log(&format!(
-        "\nvideo {width} x {height}, {frames} frames asked, {steps} steps, seed {seed}{}{}{}{}",
+    let extras = format!(
+        "{}{}{}",
         if first.is_some() { ", from a first frame" } else { "" },
         if last.is_some() { ", to a last frame" } else { "" },
         if audio_vae.is_some() { ", with sound" } else { ", silent" },
-        match &upscale {
-            Some(up) => format!(", upscaled {} times afterwards with RTX Video Super Resolution", up.times),
-            None => String::new(),
-        },
-    ));
+    );
+    match long_seconds {
+        Some(s) => log(&format!(
+            "\nlong video {s} s in {} clips of {frames} frames, {width} x {height}, {steps} steps, seed {seed}{extras}{}",
+            minimax_h3::longtake::clip_count(s),
+            match &upscale {
+                Some(up) => format!(", upscaled {} times afterwards with RTX Video Super Resolution", up.times),
+                None => String::new(),
+            },
+        )),
+        None => log(&format!(
+            "\nvideo {width} x {height}, {frames} frames asked, {steps} steps, seed {seed}{extras}{}",
+            match &upscale {
+                Some(up) => format!(", upscaled {} times afterwards with RTX Video Super Resolution", up.times),
+                None => String::new(),
+            },
+        )),
+    }
     for (path, strength) in &loras {
         log(&format!("LoRA {} at {strength}", path.display()));
     }
@@ -1718,30 +1733,42 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
     }
     let Some(Model::H3(h3)) = model.as_mut() else { unreachable!("loaded above") };
     h3.engine.set_loras(&loras).map_err(BackendError::Candle)?;
-    let request = minimax_h3::pipeline::Request {
-        prompt: &prompt,
-        width,
-        height,
-        frames,
-        steps,
-        seed,
-        first: first_rgb.as_deref(),
-        last: last_rgb.as_deref(),
+    let on_phase = |phase| match phase {
+        minimax_h3::pipeline::Phase::Loading(what, part) => tell(News::Loading(what, part)),
+        minimax_h3::pipeline::Phase::Step { done, .. } => tell(News::Progress(Progress::Step(done))),
     };
-    let clip = h3
-        .engine
-        .generate(
-            &request,
-            |phase| match phase {
-                minimax_h3::pipeline::Phase::Loading(what, part) => tell(News::Loading(what, part)),
-                minimax_h3::pipeline::Phase::Step { done, .. } => tell(News::Progress(Progress::Step(done))),
-            },
-            || stop.load(Ordering::Relaxed),
-        )
-        .map_err(|e| {
-            krea2::laps::take_notes().iter().for_each(|n| log(&format!("         {n}")));
-            BackendError::Candle(e)
-        })?;
+    let clip = if let Some(s) = long_seconds {
+        let request = minimax_h3::pipeline::LongRequest {
+            prompt: &prompt,
+            width,
+            height,
+            seconds: s,
+            steps,
+            seed,
+            first: first_rgb.as_deref(),
+            last: last_rgb.as_deref(),
+        };
+        h3.engine.generate_long(&request, on_phase, || stop.load(Ordering::Relaxed))
+    } else {
+        let request = minimax_h3::pipeline::Request {
+            prompt: &prompt,
+            width,
+            height,
+            frames,
+            steps,
+            seed,
+            first: first_rgb.as_deref(),
+            last: last_rgb.as_deref(),
+        };
+        h3.engine.generate(&request, on_phase, || stop.load(Ordering::Relaxed))
+    }
+    .map_err(|e| {
+        krea2::laps::take_notes().iter().for_each(|n| log(&format!("         {n}")));
+        BackendError::Candle(e)
+    })?;
+    if let Some(s) = long_seconds {
+        time(&format!("all {s} s ready, {} frames", clip.as_ref().map_or(0, |c| c.frames.len())));
+    }
     let Some(clip) = clip else {
         time("stopped");
         return Ok(News::Stopped);
@@ -1781,8 +1808,9 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
     let took = start.elapsed().as_secs_f32().round() as u32;
     let size = Size { w: out_width as u32, h: out_height as u32 };
     let lora_settings: String = loras.iter().map(|(path, strength)| format!(", LoRA {} at {strength}", models::name(path))).collect();
+    let long_note: String = long_seconds.map(|s| format!(", LongTake {s} s")).unwrap_or_default();
     let settings = format!(
-        "seed {seed}, {out_width} x {out_height}, {count} frames, {steps} steps, model {}, took {took} s{upscale_note}{lora_settings}",
+        "seed {seed}, {out_width} x {out_height}, {count} frames, {steps} steps, model {}, took {took} s{upscale_note}{long_note}{lora_settings}",
         models::name(&files.image_model)
     );
     // The sound is kept as H3 made it, with no loudness change.

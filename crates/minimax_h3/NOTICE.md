@@ -11,6 +11,11 @@
 - `src/dit.rs` and `crates/krea2/src/lora.rs` read MiniMax H3 LoRA files named after the
   checkpoint's own layers or after diffusers' `MiniMaxH3Transformer3DModel` (Apache-2.0, see
   above). The Rust mapping is our own.
+- `src/longtake.rs` and the clip loop in `src/pipeline.rs` follow mark9009's
+  ComfyUI-H3-LongTake (MIT, Copyright (c) 2026 ComfyUI-H3-LongTake contributors, see
+  `assets/h3-longtake-LICENSE.txt`): one clip at a time, the previous clip's last latent frames
+  copied into the next clip's head and protected through sampling, trimmed from picture and sound
+  at the join, with a colour match at the seam. The Rust code is a port for our engine.
 - `src/mp4.rs` writes AAC sound with `fdk-aac` (MIT bindings by Hailey Somerville) around the
   bundled Fraunhofer FDK AAC Codec Library (Fraunhofer FDK AAC license), and reads it back the
   same way. Texts are in `assets/fdk-aac-rs-LICENSE.txt` and `assets/fdk-aac-NOTICE.txt`.

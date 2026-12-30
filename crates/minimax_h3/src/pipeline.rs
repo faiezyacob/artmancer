@@ -1,6 +1,6 @@
-//! The text-to-video, image-to-video and audio path from a prompt to frames and sound. The DiT
-//! stays in main memory between clips, so the second clip only copies its blocks, not the whole
-//! 21 GB again.
+//! The text-to-video, image-to-video, audio and LongTake path from a prompt to frames and sound.
+//! The DiT stays in main memory between clips, so later clips only copy their blocks, not the
+//! whole 21 GB again.
 
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use candle_core::{Device, Tensor};
 
 use crate::audio_vae::AudioVae;
 use crate::dit::{Dit, ForwardInput, Keyframe};
+use crate::longtake;
 use crate::sampling::{audio_sigma, euler_step, schedule};
 use crate::text::{H3Picture, Text};
 use crate::vae_video::{VideoVaeDecoder, VideoVaeEncoder};
@@ -44,6 +45,22 @@ pub struct Request<'a> {
     pub last: Option<&'a [u8]>,
 }
 
+/// A long video made in clips with ComfyUI-H3-LongTake's clip chain.
+pub struct LongRequest<'a> {
+    /// Prompt blocks separated by a line of `---` or `***`; the last block repeats.
+    pub prompt: &'a str,
+    pub width: usize,
+    pub height: usize,
+    /// Total length of the finished video, in seconds.
+    pub seconds: u32,
+    pub steps: usize,
+    pub seed: u64,
+    /// RGB bytes of the first frame of the first clip, if the video starts from a picture.
+    pub first: Option<&'a [u8]>,
+    /// RGB bytes of the last frame of the last clip, if the video ends on one.
+    pub last: Option<&'a [u8]>,
+}
+
 /// The frames of one clip, RGB, `width * height * 3` bytes each, and its sound.
 pub struct Clip {
     pub width: usize,
@@ -71,6 +88,41 @@ pub fn clip_frames(asked: usize) -> usize {
 /// The latent frames for `frames` pixel frames.
 fn latent_frames(frames: usize) -> usize {
     if frames <= 5 { 2 } else { ((frames - 5) / 17) * 5 + 2 }
+}
+
+/// The previous clip's tail, held as clean context at the head of the next clip.
+struct Anchor<'a> {
+    video: &'a Tensor,
+    audio: &'a Tensor,
+    audio_frames: usize,
+}
+
+struct Generated {
+    clip: Clip,
+    video: Tensor,
+    audio: Tensor,
+}
+
+fn replace_video_head(x: Tensor, tail: &Tensor) -> candle_core::Result<Tensor> {
+    let (vf, total) = (tail.dim(2)?, x.dim(2)?);
+    let (_, _, _, h, w) = tail.dims5()?;
+    let (_, _, _, xh, xw) = x.dims5()?;
+    if vf >= total || h != xh || w != xw || tail.dim(1)? != x.dim(1)? || tail.dim(0)? != x.dim(0)? {
+        candle_core::bail!("the LongTake anchor does not fit the next clip's video latent")
+    }
+    let rest = x.narrow(2, vf, total - vf)?.contiguous()?;
+    let dtype = x.dtype();
+    Tensor::cat(&[tail.to_dtype(dtype)?.contiguous()?, rest], 2)
+}
+
+fn replace_audio_head(x: Tensor, tail: &Tensor) -> candle_core::Result<Tensor> {
+    let (af, total) = (tail.dim(3)?, x.dim(3)?);
+    if af == 0 || af >= total || tail.dim(0)? != x.dim(0)? || tail.dim(1)? != x.dim(1)? || tail.dim(2)? != x.dim(2)? {
+        candle_core::bail!("the LongTake anchor does not fit the next clip's audio latent")
+    }
+    let rest = x.narrow(3, af, total - af)?.contiguous()?;
+    let dtype = x.dtype();
+    Tensor::cat(&[tail.to_dtype(dtype)?.contiguous()?, rest], 3)
 }
 
 pub struct Engine {
@@ -144,30 +196,150 @@ impl Engine {
         mut tell: impl FnMut(Phase),
         mut stopped: impl FnMut() -> bool,
     ) -> candle_core::Result<Option<Clip>> {
-        if req.width % 32 != 0 || req.height % 32 != 0 {
+        let frames = clip_frames(req.frames);
+        let mut keyframes: Vec<(usize, &[u8])> = Vec::new();
+        if let Some(rgb) = req.first {
+            keyframes.push((0, rgb));
+        }
+        if let Some(rgb) = req.last {
+            keyframes.push((frames.saturating_sub(1), rgb));
+        }
+        let Some(made) = self.generate_clip(req.prompt, req.width, req.height, req.frames, req.steps, req.seed, &keyframes, None, &mut tell, &mut stopped)? else {
+            return Ok(None);
+        };
+        Ok(Some(made.clip))
+    }
+
+    /// Makes a long video in clips joined by motion, after mark9009's ComfyUI-H3-LongTake.
+    /// Every clip is 5 seconds (124 frames), with the last 5 frames of the previous clip copied
+    /// into its head and protected while it is made. The prompt may have one block per clip,
+    /// separated by a line of `---` or `***`; the last block repeats.
+    pub fn generate_long(
+        &mut self,
+        req: &LongRequest,
+        mut tell: impl FnMut(Phase),
+        mut stopped: impl FnMut() -> bool,
+    ) -> candle_core::Result<Option<Clip>> {
+        if !req.width.is_multiple_of(32) || !req.height.is_multiple_of(32) {
             candle_core::bail!("the sides must be multiples of 32, not {} x {}", req.width, req.height)
         }
-        let frames = clip_frames(req.frames);
-        let (latent_t, audio_t) = (latent_frames(frames), (frames as f64 / FPS as f64 * 40.0).round() as usize);
-        let (lat_h, lat_w) = (req.height / 16, req.width / 16);
+        let total_frames = req.seconds as usize * longtake::FPS as usize;
+        let clips = longtake::plan(total_frames, longtake::CLIP_FRAMES, longtake::CONTEXT_FRAMES)?;
+        let mut blocks = longtake::split_prompt_blocks(req.prompt);
+        if blocks.is_empty() {
+            blocks.push(String::new());
+        }
+        let video_steps = longtake::latent_steps_for_frames(longtake::CONTEXT_FRAMES)
+            .ok_or_else(|| candle_core::Error::msg("the LongTake context is not a whole number of latent steps"))?;
+        let audio_steps = longtake::audio_latent_frames(longtake::CONTEXT_FRAMES);
 
-        // 1. the prompt (with the first and last frames as pictures for the text encoder),
-        //    read from the disk and then dropped
+        let mut all_frames: Vec<Vec<u8>> = Vec::with_capacity(total_frames);
+        let mut all_audio: Option<Vec<i16>> = self.audio_vae.as_ref().map(|_| Vec::new());
+        let mut prev_video: Option<Tensor> = None;
+        let mut prev_audio: Option<Tensor> = None;
+        let mut prev_pixels: Option<Vec<Vec<u8>>> = None;
+
+        for c in &clips {
+            if stopped() {
+                return Ok(None);
+            }
+            let first_clip = c.index == 0;
+            let last_clip = c.index + 1 == clips.len();
+            let mut keyframes: Vec<(usize, &[u8])> = Vec::new();
+            if first_clip {
+                if let Some(rgb) = req.first {
+                    keyframes.push((0, rgb));
+                }
+            }
+            if last_clip {
+                if let Some(rgb) = req.last {
+                    keyframes.push((c.frames.saturating_sub(1), rgb));
+                }
+            }
+            let block = blocks[c.index.min(blocks.len() - 1)].as_str();
+            let anchor = match (prev_video.as_ref(), prev_audio.as_ref()) {
+                (Some(video), Some(audio)) => Some(Anchor { video, audio, audio_frames: audio.dim(3)? }),
+                _ => None,
+            };
+            let Some(made) = self.generate_clip(block, req.width, req.height, c.frames, req.steps, req.seed.wrapping_add(c.index as u64), &keyframes, anchor, &mut tell, &mut stopped)? else {
+                return Ok(None);
+            };
+            let Generated { clip, video, audio } = made;
+
+            // Keep only the tail latent of this clip for the next one.
+            let vt = video.dim(2)?;
+            if vt <= video_steps {
+                candle_core::bail!("clip {} is too short for the LongTake anchor", c.index)
+            }
+            let vtail = video.narrow(2, vt - video_steps, video_steps)?.to_device(&Device::Cpu)?.contiguous()?;
+            let at = audio.dim(3)?;
+            let af = audio_steps.min(at);
+            if af == 0 || af >= at {
+                candle_core::bail!("clip {} is too short for the LongTake sound anchor", c.index)
+            }
+            let atail = audio.narrow(3, at - af, af)?.to_device(&Device::Cpu)?.contiguous()?;
+            drop(video);
+            drop(audio);
+
+            if clip.frames.len() < c.context + c.new_frames {
+                candle_core::bail!("clip {} came out with {} frames, expected at least {}", c.index, clip.frames.len(), c.context + c.new_frames)
+            }
+            let mut fresh: Vec<Vec<u8>> = clip.frames.into_iter().skip(c.context).take(c.new_frames).collect();
+            if c.index > 0 {
+                if let Some(previous) = &prev_pixels {
+                    longtake::seam_match_color(&mut fresh, previous);
+                }
+            }
+            let tail_start = fresh.len().saturating_sub(longtake::SAMPLE_TAIL_FRAMES);
+            prev_pixels = Some(fresh[tail_start..].to_vec());
+            all_frames.extend(fresh);
+            if let (Some(all), Some(sound)) = (all_audio.as_mut(), clip.audio.as_ref()) {
+                all.extend(longtake::trim_audio(sound, c.context, c.new_frames));
+            }
+            prev_video = Some(vtail);
+            prev_audio = Some(atail);
+        }
+        if all_frames.len() != total_frames {
+            candle_core::bail!("LongTake made {} frames, expected {total_frames}", all_frames.len())
+        }
+        Ok(Some(Clip { width: req.width, height: req.height, frames: all_frames, audio: all_audio }))
+    }
+
+    /// One clip: prompt, keyframe pictures and optional clean head anchor from the previous clip.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_clip(
+        &mut self,
+        prompt: &str,
+        width: usize,
+        height: usize,
+        frames_asked: usize,
+        steps: usize,
+        seed: u64,
+        keyframe_pictures: &[(usize, &[u8])],
+        anchor: Option<Anchor<'_>>,
+        tell: &mut impl FnMut(Phase),
+        stopped: &mut impl FnMut() -> bool,
+    ) -> candle_core::Result<Option<Generated>> {
+        if !width.is_multiple_of(32) || !height.is_multiple_of(32) {
+            candle_core::bail!("the sides must be multiples of 32, not {width} x {height}")
+        }
+        let frames = clip_frames(frames_asked);
+        let (latent_t, audio_t) = (latent_frames(frames), (frames as f64 / FPS as f64 * 40.0).round() as usize);
+        let (lat_h, lat_w) = (height / 16, width / 16);
+
+        // 1. the prompt (with the keyframe pictures for the text encoder), read from disk then dropped
         tell(Phase::Loading("the text encoder", 0.0));
         let text = Text::load(&self.text_encoder, crate::TOKENIZER_JSON, &self.device)?;
         let mut pictures: Vec<H3Picture> = Vec::new();
-        // The first keyframe tensor is frame 0; the last keyframe tensor is frame_count - 1.
         let mut keyframe_roles: Vec<usize> = Vec::new();
-        for (rgb, frame_index) in [(req.first, 0usize), (req.last, frames.saturating_sub(1))] {
-            if let Some(rgb) = rgb {
-                if rgb.len() != req.width * req.height * 3 {
-                    candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), req.width * req.height * 3)
-                }
-                pictures.push(H3Picture { width: req.width, height: req.height, rgb });
-                keyframe_roles.push(frame_index);
+        for &(frame_index, rgb) in keyframe_pictures {
+            if rgb.len() != width * height * 3 {
+                candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), width * height * 3)
             }
+            pictures.push(H3Picture { width, height, rgb });
+            keyframe_roles.push(frame_index);
         }
-        let cond = text.encode(req.prompt, &pictures)?;
+        let cond = text.encode(prompt, &pictures)?;
         drop(text);
         self.device.synchronize()?;
 
@@ -176,10 +348,9 @@ impl Engine {
         if !keyframe_roles.is_empty() {
             tell(Phase::Loading("the keyframe encoder", 0.0));
             let encoder = VideoVaeEncoder::load(&self.vae, &self.device)?;
-            for (rgb, _) in [(req.first, 0usize), (req.last, frames.saturating_sub(1))].into_iter().filter(|(rgb, _)| rgb.is_some()) {
-                let rgb = rgb.expect("filtered above");
+            for &(_, rgb) in keyframe_pictures {
                 // [1, 24, 1, H/16, W/16] -> [24, 1, H/16, W/16], as the DiT's keyframe rows take it.
-                keyframes.push(encoder.encode_frame(rgb, req.width, req.height)?.squeeze(0)?);
+                keyframes.push(encoder.encode_frame(rgb, width, height)?.squeeze(0)?);
             }
             drop(encoder);
             self.device.synchronize()?;
@@ -210,14 +381,44 @@ impl Engine {
         let v_shape = (1usize, 24usize, latent_t, lat_h, lat_w);
         let v_count = 24 * latent_t * lat_h * lat_w;
         let a_count = 32 * 2 * audio_t;
-        let all = krea2::noise::torch_randn(req.seed, v_count + a_count);
+        let all = krea2::noise::torch_randn(seed, v_count + a_count);
         let mut x_v = Tensor::from_vec(all[..v_count].to_vec(), v_shape, &self.device)?;
         let mut x_a = Tensor::from_vec(all[v_count..].to_vec(), (1usize, 32usize, 2usize, audio_t), &self.device)?;
 
+        // LongTake inpaint anchor: the previous clip's clean tail stays at the head of both latents
+        // through every step, so the new clip continues from it instead of redrawing it.
+        let anchor_video = match anchor.as_ref() {
+            Some(a) => {
+                let t = a.video.to_device(&self.device)?;
+                let (_, _, vf, h, w) = t.dims5()?;
+                if h != lat_h || w != lat_w || vf >= latent_t {
+                    candle_core::bail!("the LongTake video anchor does not match this clip")
+                }
+                Some(t)
+            }
+            None => None,
+        };
+        let anchor_audio = match anchor.as_ref() {
+            Some(a) if a.audio_frames > 0 => {
+                let t = a.audio.to_device(&self.device)?;
+                if t.dim(3)? != a.audio_frames || a.audio_frames >= audio_t {
+                    candle_core::bail!("the LongTake audio anchor does not match this clip")
+                }
+                Some(t)
+            }
+            _ => None,
+        };
+        if let Some(t) = &anchor_video {
+            x_v = replace_video_head(x_v, t)?;
+        }
+        if let Some(t) = &anchor_audio {
+            x_a = replace_audio_head(x_a, t)?;
+        }
+
         // 5. sample on one base schedule: video shifted by 12, audio by 3
         let mut stopped_early = false;
-        let sigmas = schedule(req.steps);
-        for k in 0..req.steps {
+        let sigmas = schedule(steps);
+        for k in 0..steps {
             if stopped() {
                 stopped_early = true;
                 break;
@@ -235,7 +436,7 @@ impl Engine {
                 sigma_audio: sigma_a,
                 keyframes: &conditions,
                 frame_count: Some(frames),
-                seed: req.seed,
+                seed,
                 visual_cond_noise_aug: CONDITION_KEEP,
             };
             // `wake` brings the blocks that `adapt` added. If the card is full, half the blocks
@@ -254,8 +455,14 @@ impl Engine {
             };
             x_v = euler_step(&x_v, &out.video, sigma, sigma_next)?;
             x_a = euler_step(&x_a, &out.audio, sigma_a, sigma_a_next)?;
-            tell(Phase::Step { done: k + 1, of: req.steps });
-            if k + 1 < req.steps {
+            if let Some(t) = &anchor_video {
+                x_v = replace_video_head(x_v, t)?;
+            }
+            if let Some(t) = &anchor_audio {
+                x_a = replace_audio_head(x_a, t)?;
+            }
+            tell(Phase::Step { done: k + 1, of: steps });
+            if k + 1 < steps {
                 // Another app may have opened or closed meanwhile, as `tell` has seen.
                 dit.blocks().set_limit(respect_limit());
                 dit.blocks().adapt(false)?;
@@ -285,6 +492,34 @@ impl Engine {
             }
             None => None,
         };
-        Ok(Some(Clip { width: decoded.width, height: decoded.height, frames: decoded.frames, audio }))
+        Ok(Some(Generated { clip: Clip { width: decoded.width, height: decoded.height, frames: decoded.frames, audio }, video: x_v, audio: x_a }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::DType;
+
+    #[test]
+    fn longtake_anchor_replaces_only_the_head() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        let x = Tensor::zeros((1, 24, 4, 2, 2), DType::F32, &dev)?;
+        let tail = Tensor::ones((1, 24, 2, 2, 2), DType::F32, &dev)?;
+        let y = replace_video_head(x, &tail)?;
+        assert_eq!(y.dims(), &[1, 24, 4, 2, 2]);
+        assert!(y.narrow(2, 0, 2)?.flatten_all()?.to_vec1::<f32>()?.iter().all(|&v| v == 1.0));
+        assert!(y.narrow(2, 2, 2)?.flatten_all()?.to_vec1::<f32>()?.iter().all(|&v| v == 0.0));
+
+        let a = Tensor::zeros((1, 32, 2, 10), DType::F32, &dev)?;
+        let atail = Tensor::ones((1, 32, 2, 4), DType::F32, &dev)?;
+        let b = replace_audio_head(a, &atail)?;
+        assert_eq!(b.dims(), &[1, 32, 2, 10]);
+        assert!(b.narrow(3, 0, 4)?.flatten_all()?.to_vec1::<f32>()?.iter().all(|&v| v == 1.0));
+        assert!(b.narrow(3, 4, 6)?.flatten_all()?.to_vec1::<f32>()?.iter().all(|&v| v == 0.0));
+
+        let wrong = Tensor::zeros((1, 24, 2, 3, 2), DType::F32, &dev)?;
+        assert!(replace_video_head(Tensor::zeros((1, 24, 4, 2, 2), DType::F32, &dev)?, &wrong).is_err());
+        Ok(())
     }
 }

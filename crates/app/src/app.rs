@@ -1203,6 +1203,11 @@ impl App {
         self.settings.h3_frames.filter(|f| video::LENGTHS.iter().any(|(_, n)| n == f)).unwrap_or(video::USUAL_FRAMES)
     }
 
+    /// Total seconds of the next LongTake video, from the saved choice.
+    fn h3_long_seconds(&self) -> u32 {
+        self.settings.h3_long_seconds.filter(|s| minimax_h3::longtake::LONG_SECONDS.contains(s)).unwrap_or(minimax_h3::longtake::LONG_SECONDS[0])
+    }
+
     /// Makes a video with MiniMax H3 instead of a picture.
     fn generate_video(&mut self) {
         self.notice = None;
@@ -1242,13 +1247,16 @@ impl App {
             self.seed = new_seed();
         }
         self.last_seed = Some(self.seed);
+        let long = !self.zen() && self.settings.h3_long;
         let (size, frames, steps) = if self.zen() {
             (Size { w: video::ZEN.0, h: video::ZEN.1 }, video::USUAL_FRAMES, video::USUAL_STEPS)
         } else {
             let saved = self.settings.h3_size.filter(|&(w, h)| video::is_size(w, h)).map(|(w, h)| Size { w, h });
             let size = if video::is_size(self.size.w, self.size.h) { self.size } else { saved.unwrap_or(Size { w: video::ZEN.0, h: video::ZEN.1 }) };
-            (size, self.h3_frames(), self.steps.clamp(1, 100))
+            let frames = if long { minimax_h3::longtake::CLIP_FRAMES } else { self.h3_frames() };
+            (size, frames, self.steps.clamp(1, 100))
         };
+        let long_seconds = long.then(|| self.h3_long_seconds());
         self.size = size;
         if self.settings.h3_size != Some((size.w, size.h)) {
             // Kept apart from the size of pictures, so going back to another model finds ours again.
@@ -1290,6 +1298,7 @@ impl App {
             width: size.w as usize,
             height: size.h as usize,
             frames,
+            long_seconds,
             steps,
             seed: self.seed.into(),
             audio_vae: self.chosen(Part::H3AudioVae).cloned(),
@@ -1473,20 +1482,53 @@ impl App {
         }
         line(ui, "Length", |ui| {
             let frames = self.h3_frames();
-            let button = dropdown(ui, video::length_name(frames), theme::TEXT);
-            let mut picked = None;
+            let long = self.settings.h3_long;
+            let seconds = self.h3_long_seconds();
+            let shown = if long { format!("{seconds} s · LongTake") } else { video::length_name(frames).to_string() };
+            let button = dropdown(ui, &shown, theme::TEXT);
+            let (mut picked, mut picked_seconds, mut toggle) = (None, None, None);
             egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_START).gap(6.0).show(|ui| {
                 ui.set_width(300.0);
-                for (name, n) in video::LENGTHS {
-                    if choice_row(ui, name, &format!("{n} frames"), n == frames).clicked() {
-                        picked = Some(n);
-                        ui.close();
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if long {
+                    for s in minimax_h3::longtake::LONG_SECONDS {
+                        let clips = minimax_h3::longtake::clip_count(s);
+                        let end = if clips == 1 { "1 clip".into() } else { format!("{clips} clips") };
+                        if choice_row(ui, &format!("{s} s"), &end, s == seconds).clicked() {
+                            picked_seconds = Some(s);
+                            ui.close();
+                        }
                     }
+                    ui.label(theme::muted("Made in 5-second clips that carry on from one another. Put --- on its own line for a different prompt part per clip."));
+                } else {
+                    for (name, n) in video::LENGTHS {
+                        if choice_row(ui, name, &format!("{n} frames"), n == frames).clicked() {
+                            picked = Some(n);
+                            ui.close();
+                        }
+                    }
+                    ui.label(theme::muted("MiniMax H3 makes videos in lengths of 17 frames plus 5."));
                 }
-                ui.label(theme::muted("MiniMax H3 makes videos in lengths of 17 frames plus 5."));
+                ui.separator();
+                let mut on = long;
+                let r = switch(ui, &mut on, true, "Long video", "Long video").on_hover_text("Makes a longer video in 5-second clips: each clip carries on from the motion, picture and sound of the one before. It takes much longer, but holds together across the joins.");
+                if r.changed() {
+                    toggle = Some(on);
+                }
             });
             if let Some(n) = picked {
                 self.settings.h3_frames = Some(n);
+                self.save_settings();
+            }
+            if let Some(s) = picked_seconds {
+                self.settings.h3_long_seconds = Some(s);
+                self.save_settings();
+            }
+            if let Some(on) = toggle {
+                self.settings.h3_long = on;
+                if on && self.settings.h3_long_seconds.is_none_or(|s| !minimax_h3::longtake::LONG_SECONDS.contains(&s)) {
+                    self.settings.h3_long_seconds = Some(seconds);
+                }
                 self.save_settings();
             }
         });

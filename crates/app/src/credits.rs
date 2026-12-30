@@ -53,6 +53,7 @@ const CREDITS: [(&str, &[Credit]); 5] = [
             ("SeedVarianceEnhancer", "ChangeTheConstants", "Variety, for Z-Image", "MIT-0", "https://github.com/ChangeTheConstants/SeedVarianceEnhancer"),
             ("KreaSeedVarianceEnhancer", "HARUKI", "Variety for Krea 2", "MIT-0", "https://github.com/harukimix/KreaSeedVarianceEnhancer"),
             ("ComfyUI-Krea-Moodboards-Local", "ANe5s", "Moodboards by Krea, read from your own copy", "Not part of the app", "https://github.com/ANe5s/ComfyUI-Krea-Moodboards-Local"),
+            ("ComfyUI-H3-LongTake", "mark9009", "Long videos in clips that carry motion on from the one before", "MIT", "https://github.com/mark9009/ComfyUI-H3-LongTake"),
         ],
     ),
     (

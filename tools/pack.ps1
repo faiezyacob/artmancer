@@ -46,6 +46,7 @@ $licences = @{
     "crates\minimax_h3\assets\fdk-aac-rs-LICENSE.txt"      = "fdk-aac-rs"
     "crates\minimax_h3\assets\fdk-aac-NOTICE.txt"          = "Fraunhofer-FDK-AAC"
     "crates\minimax_h3\assets\openh264-LICENSE.txt"        = "OpenH264"
+"crates\minimax_h3\assets\h3-longtake-LICENSE.txt"     = "ComfyUI-H3-LongTake"
     "crates\character\character-architect-LICENSE.txt"     = "ComfyUI-CharacterArchitect"
     "docs\rust-packages-licences.txt"                      = "Rust-packages"
 }

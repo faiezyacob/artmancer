@@ -334,6 +334,10 @@ pub struct Settings {
     pub video_muted: bool,
     /// Length of the next MiniMax H3 clip, in the frames the model makes.
     pub h3_frames: Option<usize>,
+    /// Long video with the H3 LongTake clip chain, chosen inside Length.
+    pub h3_long: bool,
+    /// Total seconds of a long video: 20, 25, 30, 35, 40, 45 or 50.
+    pub h3_long_seconds: Option<u32>,
     /// The size last asked for when MiniMax H3 was the chosen model.
     pub h3_size: Option<(u32, u32)>,
     /// Width and height of the window when it was closed.
