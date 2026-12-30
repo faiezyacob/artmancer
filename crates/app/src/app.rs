@@ -1760,7 +1760,9 @@ impl App {
     /// Draws the preview in its own window, or closes it when told to. Returns whether it closed.
     fn popout_window(&mut self, ctx: &egui::Context) -> bool {
         let Some(popout) = self.popout else { return false };
-        if !matches!(self.stage, Stage::Idle) || self.settings.studio || (self.gallery.shown.is_none() && self.video.is_none()) {
+        if self.settings.studio
+            || (matches!(self.stage, Stage::Idle | Stage::Writing) && self.gallery.shown.is_none() && self.video.is_none())
+        {
             self.popout = None;
             return true;
         }
@@ -1785,23 +1787,30 @@ impl App {
                 closed = true;
             }
             if !closed {
-                match self.shown_video_state(&child) {
-                    VideoState::Active => self.video_area(ui, full, true),
-                    VideoState::Loading => {
-                        if let Some(i) = self.gallery.shown {
-                            self.loading_clip(ui, full, i);
+                match self.stage {
+                    Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_) => self.working_area(ui, full),
+                    _ => match self.shown_video_state(&child) {
+                        VideoState::Active => self.video_area(ui, full, true),
+                        VideoState::Loading => {
+                            if let Some(i) = self.gallery.shown {
+                                self.loading_clip(ui, full, i);
+                            }
                         }
-                    }
-                    VideoState::None => self.popout_picture(ui, full),
+                        VideoState::None => self.popout_picture(ui, full),
+                    },
+                }
+                // The same square bullets as the main app, to change to another picture or clip.
+                let count = self.gallery.pictures.len();
+                if matches!(self.stage, Stage::Idle | Stage::Writing) && count > 1 && self.gallery.shown.is_some() {
+                    let middle = Pos2::new(full.right() - 24.0, full.center().y);
+                    let many = 6.min(count) as f32;
+                    ui.painter().rect_filled(Rect::from_center_size(middle, Vec2::new(18.0, many * 22.0 + 4.0)), 0.0, Color32::from_black_alpha(110));
+                    self.latest(ui, middle, "popout latest");
                 }
                 // Our own close button, also for backends without a native frame.
-                let close = Rect::from_min_size(Pos2::new(full.right() - 44.0, full.top() + 10.0), Vec2::splat(34.0));
-                ui.scope_builder(UiBuilder::new().max_rect(close), |ui| {
-                    ui.painter().rect_filled(close, 0.0, Color32::from_black_alpha(140));
-                    if icon_button(ui, "Bring the preview back (Esc)", &icons::CLOSE).clicked() {
-                        closed = true;
-                    }
-                });
+                if overlay_button(ui, Pos2::new(full.right() - 28.0, full.top() + 28.0), "Bring the preview back (Esc)", &icons::CLOSE) {
+                    closed = true;
+                }
             }
             if closed {
                 child.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1811,6 +1820,39 @@ impl App {
             self.popout = None;
         }
         closed
+    }
+
+    /// The preview while a picture is being made or made larger: the latest look, its step and
+    /// the line below it.
+    fn working_area(&self, ui: &mut egui::Ui, area: Rect) {
+        let larger = matches!(self.stage, Stage::Upscaling(_) | Stage::Loading("the upscaler", _));
+        let old = self.gallery.shown.filter(|_| larger).and_then(|i| self.gallery.pictures[i].full.as_ref());
+        let texture = self.preview.as_ref().or(old);
+        let size = self.making().0;
+        let shape = texture.map_or(Vec2::new(size.w as f32, size.h as f32), |t| t.resolution_vec2());
+        let rect = fit(shape, area);
+        let p = ui.painter();
+        match texture {
+            Some(t) => egui::Image::from_texture(t).paint_at(ui, rect),
+            None => {
+                p.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                theme::brackets(p, rect.shrink(1.0), theme::MUTED);
+            }
+        }
+        self.paint_count(p, rect);
+        let below = match (&self.stage, self.pace) {
+            (Stage::Loading("the frames", _), _) => "Decoding the frames".into(),
+            (Stage::Loading(..), _) => "Only when a model is used for the first time".into(),
+            (Stage::Working(Progress::Step(_)), Some((_, left))) if left >= 1.0 => format!("About {left:.0} seconds left"),
+            _ => String::new(),
+        };
+        let mut under = rect.left_bottom() + Vec2::new(0.0, 28.0);
+        if matches!(self.stage, Stage::Loading(..)) && !self.settings.serious {
+            let line = quips::at(self.quip, ui.input(|i| i.time));
+            p.text(under - Vec2::new(0.0, 8.0), Align2::LEFT_CENTER, line, FontId::proportional(16.0), theme::YELLOW);
+            under.y += 14.0;
+        }
+        p.text(under, Align2::LEFT_CENTER, below, FontId::proportional(14.5), theme::TEXT);
     }
 
     fn popout_picture(&mut self, ui: &mut egui::Ui, area: Rect) {
@@ -3599,7 +3641,7 @@ impl App {
 
     /// A desktop notification when a job ends while the window is not in front.
     fn notify_background(&self, ctx: &egui::Context, title: &str, body: &str, urgent: bool) {
-        if !self.settings.notifies() {
+        if !self.settings.notifies() || self.popout.is_some() {
             return;
         }
         let away = ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false));
@@ -6055,7 +6097,7 @@ impl App {
         let held = self.batch.held(&self.gallery).filter(|_| !matches!(self.stage, Stage::Idle));
         match (&self.stage, self.gallery.shown) {
             _ if self.gallery.open => self.gallery(ui),
-            _ if self.popout.is_some() && matches!(self.stage, Stage::Idle) => {
+            _ if self.popout.is_some() => {
                 ui.painter().text(area.center() - Vec2::new(0.0, 24.0), Align2::CENTER_CENTER, "Preview is open in its own window", FontId::proportional(16.0), theme::MUTED);
                 let rect = Rect::from_center_size(area.center() + Vec2::new(0.0, 18.0), Vec2::new(170.0, 36.0));
                 if ui.put(rect, egui::Button::new("Bring it back")).on_hover_text("Close the preview window and show it here again").clicked() {
@@ -6078,36 +6120,7 @@ impl App {
             }
             (Stage::Idle | Stage::Writing, _) if self.shown_video() => self.video_area(ui, area, false),
             (Stage::Idle | Stage::Writing, None) => self.first_time(ui),
-            (Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_), _) => {
-                let larger = matches!(self.stage, Stage::Upscaling(_) | Stage::Loading("the upscaler", _));
-                let old = self.gallery.shown.filter(|_| larger).and_then(|i| self.gallery.pictures[i].full.as_ref());
-                let texture = self.preview.as_ref().or(old);
-                let size = self.making().0;
-                let shape = texture.map_or(Vec2::new(size.w as f32, size.h as f32), |t| t.resolution_vec2());
-                let rect = fit(shape, area);
-                let p = ui.painter();
-                match texture {
-                    Some(t) => egui::Image::from_texture(t).paint_at(ui, rect),
-                    None => {
-                        p.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
-                        theme::brackets(p, rect.shrink(1.0), theme::MUTED);
-                    }
-                }
-                self.paint_count(p, rect);
-                let below = match (&self.stage, self.pace) {
-                    (Stage::Loading("the frames", _), _) => "Decoding the frames".into(),
-                    (Stage::Loading(..), _) => "Only when a model is used for the first time".into(),
-                    (Stage::Working(Progress::Step(_)), Some((_, left))) if left >= 1.0 => format!("About {left:.0} seconds left"),
-                    _ => String::new(),
-                };
-                let mut under = rect.left_bottom() + Vec2::new(0.0, 28.0);
-                if matches!(self.stage, Stage::Loading(..)) && !self.settings.serious {
-                    let line = quips::at(self.quip, ui.input(|i| i.time));
-                    p.text(under - Vec2::new(0.0, 8.0), Align2::LEFT_CENTER, line, FontId::proportional(16.0), theme::YELLOW);
-                    under.y += 14.0;
-                }
-                p.text(under, Align2::LEFT_CENTER, below, FontId::proportional(14.5), theme::TEXT);
-            }
+            (Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_), _) => self.working_area(ui, area),
             (Stage::Idle | Stage::Writing, Some(i)) => {
                 match self.shown_video_state(ui.ctx()) {
                     VideoState::Active => {
@@ -6400,6 +6413,18 @@ pub fn list_height(ui: &egui::Ui) -> f32 {
 
 /// A yellow pixel icon to click, without a frame. It turns white under the pointer, where its
 /// name also appears.
+/// A round-cornered dark button laid over a preview in the pop-out window, with its icon
+/// centered in the background.
+fn overlay_button(ui: &mut egui::Ui, center: Pos2, hint: &str, icon: &Icon) -> bool {
+    let bg = Rect::from_center_size(center, Vec2::splat(36.0));
+    let inside = Rect::from_center_size(center, Vec2::splat(30.0));
+    ui.scope_builder(UiBuilder::new().max_rect(inside), |ui| {
+        ui.painter().rect_filled(bg, 0.0, Color32::from_black_alpha(150));
+        icon_button(ui, hint, icon).clicked()
+    })
+    .inner
+}
+
 pub fn icon_button(ui: &mut egui::Ui, hint: &str, icon: &Icon) -> egui::Response {
     let (rect, button) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint));
@@ -7069,8 +7094,8 @@ impl eframe::App for App {
         // In a small window a drawer leaves no room for it.
         if area.width() > 160.0 {
             ui.scope_builder(part_of("picture", area), |ui| self.picture(ui));
-            if !self.gallery.open {
-                self.latest(ui, Pos2::new(egui::lerp(go.right()..=end - 44.0, side.max(prompt)), area.center().y - 26.0));
+            if !self.gallery.open && self.popout.is_none() {
+                self.latest(ui, Pos2::new(egui::lerp(go.right()..=end - 44.0, side.max(prompt)), area.center().y - 26.0), "latest");
             }
         }
         self.go_button(ui, go);
@@ -7299,7 +7324,7 @@ impl App {
     }
 
     /// Squares for the latest pictures, to go through them.
-    fn latest(&mut self, ui: &mut egui::Ui, middle: Pos2) {
+    fn latest(&mut self, ui: &mut egui::Ui, middle: Pos2, salt: &'static str) {
         const MANY: usize = 6;
         const STEP: f32 = 22.0;
         let Some(shown) = self.gallery.shown.filter(|_| matches!(self.stage, Stage::Idle)) else { return };
@@ -7308,11 +7333,11 @@ impl App {
             return;
         }
         let many = MANY.min(count);
-        let first = shown.saturating_sub(many - 1);
+        let first = shown.saturating_sub(many / 2).min(count - many);
         for n in 0..many {
             let i = first + n;
             let at = middle + Vec2::new(0.0, (n as f32 - (many - 1) as f32 / 2.0) * STEP);
-            let r = ui.interact(Rect::from_center_size(at, Vec2::splat(STEP)), egui::Id::unique(("latest", n)), Sense::click());
+            let r = ui.interact(Rect::from_center_size(at, Vec2::splat(STEP)), egui::Id::unique((salt, n)), Sense::click());
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, i == shown, format!("Image {}", i + 1)));
             let (side, ink) = match i == shown {
                 true => (10.0, theme::YELLOW),
