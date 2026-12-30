@@ -17,6 +17,7 @@ mod list_panel;
 mod lists;
 mod mask;
 mod models;
+mod notify;
 mod painter;
 mod person;
 #[cfg(feature = "vulkan")]

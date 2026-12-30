@@ -83,7 +83,7 @@ const CREDITS: [(&str, &[Credit]); 5] = [
 ];
 
 /// Returns whether one of the switches was pressed. No glass, no switch for it.
-pub fn show(ui: &mut egui::Ui, quips: &mut bool, news: &mut bool, glass: Option<&mut bool>) -> bool {
+pub fn show(ui: &mut egui::Ui, quips: &mut bool, news: &mut bool, notify: Option<&mut bool>, glass: Option<&mut bool>) -> bool {
     ui.add_space(6.0);
     ui.label(RichText::new("Artmancer was born from wishes.").font(theme::michroma(18.0)).color(theme::YELLOW));
     ui.label("Its logo is a glass half full.");
@@ -126,6 +126,9 @@ pub fn show(ui: &mut egui::Ui, quips: &mut bool, news: &mut bool, glass: Option<
             }
         });
     });
+    if let Some(notify) = notify {
+        pressed |= switch(ui, notify, true, "Notify when done", "Notify when done").on_hover_text("Shows a Windows notification and flashes the taskbar button when a picture or video is ready while Artmancer is in the background").changed();
+    }
     if let Some(glass) = glass {
         pressed |= switch(ui, glass, true, "Glass", "Your desktop shines through the window, except on full screen. May need a restart").changed();
     }

@@ -258,6 +258,8 @@ pub struct Settings {
     pub solid: bool,
     /// The app doesn't ask for a newer version when it starts.
     pub no_news: bool,
+    /// No desktop notification when a picture or video is ready in the background.
+    pub no_notify: bool,
     /// Makes room on the graphics card for the apps in `respect_apps` while one of them is
     /// open. On until switched off.
     pub respect_others: Option<bool>,
@@ -370,6 +372,11 @@ impl Settings {
     /// Whether room is made on the graphics card for the listed apps while one of them is open.
     pub fn respects(&self) -> bool {
         self.respect_others.unwrap_or(true)
+    }
+
+    /// Whether finished pictures and videos send a desktop notification while the window is out of sight.
+    pub fn notifies(&self) -> bool {
+        !self.no_notify
     }
 
     pub fn save(&self) -> Result<(), String> {

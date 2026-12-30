@@ -2950,10 +2950,12 @@ impl App {
                     if matches!(self.stage, Stage::Idle) {
                         self.batch.end();
                         self.end_game();
+                        self.notify_background(ctx, "Picture ready", "Your picture is ready in Artmancer.", false);
                     }
                 }
                 News::Video(made) => {
                     let worker::VideoMade { frames, width, height, count, png, mp4, prompt, size, seed, took, sound, audio, error, remark } = *made;
+                    let bad = error.is_some();
                     self.preview = None;
                     self.stage = Stage::Idle;
                     self.making = None;
@@ -2978,6 +2980,16 @@ impl App {
                     self.turn = (1, 1);
                     let player = self.clip_player(png, mp4, clip);
                     self.video = Some(player);
+                    if bad {
+                        self.notify_background(ctx, "Video not saved", "The clip was made, but it could not be saved. Open Artmancer to see why.", true);
+                    } else {
+                        let body = format!(
+                            "Your {} s video{} is ready in Artmancer.",
+                            (count as f32 / minimax_h3::pipeline::FPS).round().max(1.0) as u32,
+                            if sound { " with sound" } else { "" }
+                        );
+                        self.notify_background(ctx, "Video ready", &body, false);
+                    }
                 }
                 News::Prompt(text, all) if self.for_studio => {
                     self.studio.wrote(text, all);
@@ -3013,6 +3025,7 @@ impl App {
                     self.batch.end();
                     self.end_game();
                     if let News::Failed(e) = news {
+                        self.notify_background(ctx, "Artmancer could not finish", &e, true);
                         self.notice = Some(e);
                     }
                 }
@@ -3439,6 +3452,23 @@ impl App {
         self.notice = Some(text.into());
     }
 
+    /// A desktop notification when a job ends while the window is not in front.
+    fn notify_background(&self, ctx: &egui::Context, title: &str, body: &str, urgent: bool) {
+        if !self.settings.notifies() {
+            return;
+        }
+        let away = ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false));
+        if !away {
+            return;
+        }
+        crate::notify::show(title, body);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(if urgent {
+            egui::UserAttentionType::Critical
+        } else {
+            egui::UserAttentionType::Informational
+        }));
+    }
+
     /// For whoever lacks a model. The page about folders is beside it.
     fn open_downloads(&mut self) {
         (self.show_settings, self.page) = (true, Page::Downloads);
@@ -3495,10 +3525,12 @@ impl App {
                     let mut quips = !self.settings.serious;
                     let mut glass = !self.settings.solid;
                     let mut news = !self.settings.no_news;
-                    if credits::show(ui, &mut quips, &mut news, glass::can().then_some(&mut glass)) {
+                    let mut notify = !self.settings.no_notify;
+                    if credits::show(ui, &mut quips, &mut news, Some(&mut notify), glass::can().then_some(&mut glass)) {
                         self.settings.serious = !quips;
                         self.settings.solid = !glass;
                         self.settings.no_news = !news;
+                        self.settings.no_notify = !notify;
                     }
                     return;
                 }
