@@ -1487,7 +1487,7 @@ impl App {
             let shown = if long { format!("{seconds} s · LongTake") } else { video::length_name(frames).to_string() };
             let button = dropdown(ui, &shown, theme::TEXT);
             let (mut picked, mut picked_seconds, mut toggle) = (None, None, None);
-            egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_START).gap(6.0).show(|ui| {
+            egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_START).gap(6.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_width(300.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if long {
