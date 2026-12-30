@@ -3335,10 +3335,12 @@ impl App {
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(700));
         ui.add_space(8.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Done").clicked() {
-                ui.close();
-            }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Done").clicked() {
+                    ui.close();
+                }
+            });
         });
     }
 
@@ -3381,10 +3383,12 @@ impl App {
             None => {}
         }
         ui.add_space(12.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Done").clicked() {
-                ui.close();
-            }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Done").clicked() {
+                    ui.close();
+                }
+            });
         });
     }
 
