@@ -1712,6 +1712,43 @@ impl App {
         self.popout = Some(Popout { size });
     }
 
+    /// The shape of what the preview pane shows now: the clip, the shown picture, or the
+    /// size being made.
+    fn preview_shape(&self) -> egui::Vec2 {
+        if self.shown_video() {
+            if let Some(player) = &self.video {
+                return egui::Vec2::new(player.clip.width as f32, player.clip.height as f32);
+            }
+        }
+        if matches!(self.stage, Stage::Idle | Stage::Writing) {
+            if let Some(picture) = self.gallery.shown.and_then(|i| self.gallery.pictures.get(i)) {
+                if let Some(size) = picture.size {
+                    return egui::Vec2::new(size.w as f32, size.h as f32);
+                }
+            }
+        }
+        let size = self.making().0;
+        egui::Vec2::new(size.w as f32, size.h as f32)
+    }
+
+    /// The pop-out button on the corner of the preview pane, there for a shown picture,
+    /// a clip and a picture still being made.
+    fn preview_popout_button(&mut self, ui: &mut egui::Ui, area: Rect) {
+        if self.gallery.open || self.popout.is_some() || area.width() < 96.0 || area.height() < 96.0 {
+            return;
+        }
+        let showing = matches!(self.stage, Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_))
+            || (matches!(self.stage, Stage::Idle | Stage::Writing) && (self.gallery.shown.is_some() || self.video.is_some()));
+        if !showing {
+            return;
+        }
+        let center = Pos2::new(area.right() - 28.0, area.top() + 28.0);
+        if overlay_button(ui, center, "Pop out the preview into its own window", &icons::POPOUT) {
+            let shape = self.preview_shape();
+            self.open_popout(ui.ctx(), shape);
+        }
+    }
+
     /// The first frame of a clip while its video file is still being read.
     fn loading_clip(&mut self, ui: &mut egui::Ui, area: Rect, i: usize) {
         self.gallery.want_full(i);
@@ -1978,7 +2015,7 @@ impl App {
         let width = rect.width().max(400.0).min(area.width());
         let left = (rect.center().x - width / 2.0).min(area.right() - width).max(area.left());
         let row = Rect::from_min_size(Pos2::new(left, rect.bottom() + 10.0), Vec2::new(width, 36.0));
-        let (mut about, mut remove, mut reveal, mut shut, mut into_window) = (false, false, false, false, false);
+        let (mut about, mut remove, mut reveal, mut shut) = (false, false, false, false);
         if !popout {
             ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
                 ui.label(format!("{} × {}", clip.width, clip.height));
@@ -1990,7 +2027,6 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     remove |= icon_button(ui, DELETE, &icons::TRASH).clicked();
                     shut |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
-                    into_window |= icon_button(ui, "Pop out the preview into its own window", &icons::POPOUT).clicked();
                     about |= at.is_some() && icon_button(ui, INFO, &icons::INFO).clicked();
                     if !prompt.is_empty() {
                         copy_button(ui, "Copy the prompt", &prompt);
@@ -2044,9 +2080,6 @@ impl App {
             self.save_settings();
         }
         self.video = Some(player);
-        if into_window {
-            self.open_popout(&ctx, Vec2::new(clip.width as f32, clip.height as f32));
-        }
     }
 
     /// Moves the picture at `i` to the Recycle Bin, and the video file beside it when it is a
@@ -6134,7 +6167,7 @@ impl App {
                     VideoState::None => {}
                 }
                 self.gallery.want_full(i);
-                let (mut save, mut copy, mut again, mut play, mut reuse, mut refer, mut part, mut join, mut about, mut away, mut larger, mut close, mut into_window) = (false, false, false, false, false, false, false, false, false, false, None, false, false);
+                let (mut save, mut copy, mut again, mut play, mut reuse, mut refer, mut part, mut join, mut about, mut away, mut larger, mut close) = (false, false, false, false, false, false, false, false, false, false, None, false);
                 let how = self.upscale_by(self.times()).filter(|_| matches!(self.stage, Stage::Idle));
                 let picture = &self.gallery.pictures[i];
                 let Some(texture) = &picture.full else {
@@ -6201,7 +6234,6 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             away |= icon_button(ui, DELETE, &icons::TRASH).clicked();
                             close |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
-                            into_window |= icon_button(ui, "Pop out the preview into its own window", &icons::POPOUT).clicked();
                             if !picture.prompt.is_empty() {
                                 copy_button(ui, "Copy the prompt", &picture.prompt);
                             }
@@ -6226,10 +6258,6 @@ impl App {
                 }
                 if let (true, Some(size), Stage::Idle) = (view, picture.size, &self.stage) {
                     self.viewer = Some(Viewer::new(ui.ctx(), size, texture.clone(), picture.file.clone(), picture.before.clone()));
-                    return;
-                }
-                if into_window {
-                    self.open_popout(ui.ctx(), shape);
                     return;
                 }
                 if let (Some(how), Some(file)) = (larger, picture.file.clone()) {
@@ -7094,6 +7122,7 @@ impl eframe::App for App {
         // In a small window a drawer leaves no room for it.
         if area.width() > 160.0 {
             ui.scope_builder(part_of("picture", area), |ui| self.picture(ui));
+            self.preview_popout_button(ui, area);
             if !self.gallery.open && self.popout.is_none() {
                 self.latest(ui, Pos2::new(egui::lerp(go.right()..=end - 44.0, side.max(prompt)), area.center().y - 26.0), "latest");
             }
