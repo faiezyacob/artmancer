@@ -25,8 +25,6 @@ const REFINER_LAYERS: usize = 2;
 const HEADS: usize = 56;
 const HEAD_DIM: usize = 128;
 const ROTARY_PAIRS: usize = 48;
-const CURVE_DIM: usize = 8;
-const CURVE_GRID: usize = 1025;
 const EPS: f64 = 1e-5;
 const MAX_SCORES: usize = 1 << 27;
 const PATCH: usize = 2;
@@ -81,7 +79,7 @@ impl Rms {
     }
 }
 
-/// The AdaLN projection of one block: the 8-value time features to `parts` vectors for each
+/// The AdaLN projection of one block: the time features to `parts` vectors for each
 /// `(time, modality)` row. A `Linear`, so that a LoRA fits it as it fits the other layers.
 #[derive(Clone)]
 struct Adaln {
@@ -105,7 +103,7 @@ impl Adaln {
         self.linear.size() + self.parts * self.modalities * HIDDEN * 4
     }
 
-    /// `time`: `[times, 8]` -> `parts` tensors of `[times * modalities, HIDDEN]`.
+    /// `time`: `[times, dim]` -> `parts` tensors of `[times * modalities, HIDDEN]`.
     fn forward(&self, time: &Tensor) -> Result<Vec<Tensor>> {
         let n = time.dim(0)?;
         let y = self.linear.forward(&time.unsqueeze(0)?)?;
@@ -114,35 +112,39 @@ impl Adaln {
 }
 
 /// The checkpoint's time-conditioning table, read as a piecewise-linear curve over `[0, 1]`.
+/// Checkpoints come with different table sizes: 1025 x 8 (rank 8), or 4097 x 16 (rank 16,
+/// as PinkCherry's finetunes are); the table's width is the AdaLN projection's input width.
 struct TimeCurve {
     table: Vec<f32>,
+    grid: usize,
+    dim: usize,
 }
 
 impl TimeCurve {
     fn load(w: &mut Weights) -> Result<Self> {
         let t = w.take("adaln_t_table", DType::F32)?;
         let (grid, dim) = t.dims2()?;
-        if grid != CURVE_GRID || dim != CURVE_DIM {
-            candle_core::bail!("adaln_t_table is {grid} x {dim}, not {CURVE_GRID} x {CURVE_DIM}")
+        if grid < 2 || dim == 0 {
+            candle_core::bail!("adaln_t_table is {grid} x {dim}, too small to be a curve")
         }
-        Ok(Self { table: t.flatten_all()?.to_vec1::<f32>()? })
+        Ok(Self { table: t.flatten_all()?.to_vec1::<f32>()?, grid, dim })
     }
 
-    /// `[n, 8]` features for the given times, clamped to `[0, 1]`.
+    /// `[n, dim]` features for the given times, clamped to `[0, 1]`.
     fn at(&self, times: &[f32], device: &Device) -> Result<Tensor> {
-        let last = CURVE_GRID - 1;
-        let mut out = Vec::with_capacity(times.len() * CURVE_DIM);
+        let last = self.grid - 1;
+        let mut out = Vec::with_capacity(times.len() * self.dim);
         for &t in times {
             let pos = t.clamp(0.0, 1.0) * last as f32;
             let i0 = (pos.floor() as usize).min(last - 1);
             let frac = pos - i0 as f32;
-            for k in 0..CURVE_DIM {
-                let a = self.table[i0 * CURVE_DIM + k];
-                let b = self.table[(i0 + 1) * CURVE_DIM + k];
+            for k in 0..self.dim {
+                let a = self.table[i0 * self.dim + k];
+                let b = self.table[(i0 + 1) * self.dim + k];
                 out.push(a + (b - a) * frac);
             }
         }
-        Tensor::from_vec(out, (times.len(), CURVE_DIM), device)
+        Tensor::from_vec(out, (times.len(), self.dim), device)
     }
 }
 
@@ -949,6 +951,22 @@ mod tests {
         // Without a hold everything is denoised at the step's own timestep.
         let plain = Layout::new(None, 2, 10, 4, 2, 2, &[], &[], None, (0, 0, 6, 0), (0, 0))?;
         assert_eq!(plain.segments, vec![(0, 2, 1), (2, 22, 8), (22, 26, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_time_curve_takes_the_checkpoints_own_size() -> Result<()> {
+        // Checkpoints come with 1025 x 8 or 4097 x 16 tables (PinkCherry's rank-16 AdaLN);
+        // the curve reads any grid and width, linearly in between and clamped at the ends.
+        let curve = TimeCurve { table: vec![0.0, 10.0, 1.0, 20.0, 2.0, 30.0], grid: 3, dim: 2 };
+        let features = curve.at(&[0.0, 0.25, 0.5, 1.0, 2.0], &Device::Cpu)?;
+        assert_eq!(features.dims(), &[5, 2]);
+        let values = features.to_vec2::<f32>()?;
+        assert_eq!(values[0], vec![0.0, 10.0]);
+        assert_eq!(values[1], vec![0.5, 15.0]);
+        assert_eq!(values[2], vec![1.0, 20.0]);
+        assert_eq!(values[3], vec![2.0, 30.0]);
+        assert_eq!(values[4], vec![2.0, 30.0]);
         Ok(())
     }
 

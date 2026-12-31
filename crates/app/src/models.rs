@@ -318,6 +318,16 @@ pub fn h3_concept(file: &Path) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
+/// Whether a video LoRA's action (from its name) is what a video idea is about: most of its
+/// words are in the idea, such as "Titty Drop" in "letting her breasts drop free in a bouncy
+/// titty drop". The idea is matched without regard to case.
+pub fn h3_concept_matches(concept: &str, idea: &str) -> bool {
+    let idea = idea.to_lowercase();
+    let words: Vec<String> = concept.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2).map(str::to_lowercase).collect();
+    let found = words.iter().filter(|w| idea.contains(w.as_str())).count();
+    found > 0 && found * 5 >= words.len() * 3
+}
+
 /// Each kind, what to call it, and which file is meant.
 pub const KINDS: [(Part, &str, &str); 34] = [
     (Part::ImageModel, "Krea 2 model", "Krea 2 Turbo"),
@@ -589,6 +599,21 @@ mod tests {
         assert_eq!(concept("h3-realism-people-t2v-i2v-r2v.safetensors"), None);
         assert_eq!(concept("minimax_h3_fl2va_turbo_larryvrh_v4_rank4_pruned_model.safetensors"), None);
         assert_eq!(concept("better_motion_h3_lora_v1_500.safetensors"), None);
+    }
+
+    #[test]
+    fn a_video_idea_picks_the_lora_made_for_its_action() {
+        let fits = |lora: &str, idea: &str| h3_concept_matches(&h3_concept(Path::new(lora)).unwrap(), idea);
+        let titty = "MM-H3 - Titty Drop v2.safetensors";
+        let pillow = "MM-H3 - Pillow Humping v2.safetensors";
+        let finger = "female_finger_masturbate_fp16.safetensors";
+        let titty_idea = "slowly pulling her top up and letting her breasts drop free in a bouncy titty drop";
+        let pillow_idea = "straddling a pillow and grinding her hips into it in a slow pillow humping rhythm";
+        assert!(fits(titty, titty_idea));
+        assert!(!fits(titty, pillow_idea));
+        assert!(fits(pillow, pillow_idea));
+        assert!(fits(finger, "lying back and fingering herself in a female finger masturbate close-up"));
+        assert!(!fits(finger, "giving a slow, deep blowjob while looking up at the camera"));
     }
 
     #[test]

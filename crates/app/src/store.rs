@@ -326,6 +326,9 @@ pub struct Settings {
     pub qwen_edit2511_upscale: bool,
     /// MiniMax H3 has no LoRA support yet; the lists stay empty.
     pub h3_loras: Vec<(PathBuf, f64)>,
+    /// The video LoRA the VIDEO pane makes its random videos with. None lets it pick the one
+    /// that fits the rolled action.
+    pub h3_video_lora: Option<PathBuf>,
     /// Videos are made larger after MiniMax H3 is done, with RTX Video Super Resolution.
     pub h3_upscale: bool,
     /// How many times as large, from 2 to 4, or 0 before the first choice.

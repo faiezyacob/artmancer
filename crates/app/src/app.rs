@@ -111,7 +111,7 @@ const TABS: [(Drawer, &str, f32, egui::Key, &str); 4] = [
     (Drawer::Styles, "STYLES", 116.0, egui::Key::L, "Looks to pick by an example (Ctrl+L)"),
     (Drawer::Character, "CHARACTER", 156.0, egui::Key::K, "Describe a person with lists and dice (Ctrl+K)"),
     (Drawer::RefMods, "REFMODS", 136.0, egui::Key::R, "Your characters and styles, each from a few pictures (Ctrl+R)"),
-    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a video for a LoRA: plans the prompt, draws the first frame with your Character and the Karina LoRA, then makes the video (Ctrl+M)"),
+    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a random NSFW video: rolls an idea, plans the prompt, draws the first frame with your Character and the Karina LoRA, then makes the video (Ctrl+M)"),
 ];
 const DELETE: &str = "Delete: moves it to the Recycle Bin";
 const CLOSE_PREVIEW: &str = "Close the preview (Esc)";
@@ -183,11 +183,49 @@ struct Keyframe {
 /// the video itself is made with the LoRA. The normal Generate button is not part of this.
 #[derive(Clone)]
 struct VideoPlan {
-    /// The video LoRA whose name gives the action the prompt is planned for.
-    lora: PathBuf,
+    /// What the plan is for, shown while it works: the LoRA's action or its name.
+    what: String,
     /// The prompt in the box before the plan started, put back if it is stopped or fails.
     previous: String,
     step: PlanStep,
+}
+
+/// A random NSFW video idea of the VIDEO pane: what happens, where, how it is filmed and the
+/// look. Each part comes from a list (`nsfw_acts`, `nsfw_places`, `nsfw_shots`, `nsfw_looks`),
+/// which can be edited in Settings, Lists.
+#[derive(Clone, PartialEq)]
+struct VideoIdea {
+    action: String,
+    place: String,
+    shot: String,
+    look: String,
+}
+
+impl VideoIdea {
+    /// The idea in a phrase: what happens, where, how it is filmed and the look.
+    fn words(&self) -> String {
+        let mut words = String::new();
+        let mut add = |part: &str, before: &str| {
+            let part = part.trim();
+            if part.is_empty() {
+                return;
+            }
+            if !words.is_empty() {
+                words.push_str(", ");
+            }
+            words.push_str(before);
+            words.push_str(part);
+        };
+        add(&self.action, "");
+        add(&self.place, "in ");
+        add(&self.shot, "filmed as ");
+        add(&self.look, "with ");
+        words
+    }
+
+    fn empty(&self) -> bool {
+        self.action.is_empty() && self.place.is_empty() && self.shot.is_empty() && self.look.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -399,8 +437,10 @@ pub struct App {
     video_sized: bool,
     /// LongTake: the clip being made, from 1, and how many the video has; `None` for other work.
     clips: Option<(usize, usize)>,
-    /// A video being made for a chosen H3 LoRA: plan, first frame, then the video.
+    /// A video being made from the VIDEO pane: plan, first frame, then the video.
     video_plan: Option<VideoPlan>,
+    /// The VIDEO pane's random idea: action, place, camera and look.
+    video_idea: VideoIdea,
 }
 
 impl App {
@@ -505,6 +545,7 @@ impl App {
             video_sized: false,
             clips: None,
             video_plan: None,
+            video_idea: VideoIdea { action: String::new(), place: String::new(), shot: String::new(), look: String::new() },
         };
         app.worker.respect(app.settings.respects(), app.settings.respect_apps.clone());
         app.look();
@@ -1423,10 +1464,93 @@ impl App {
         self.settings.loras.iter().find(|(p, _)| karina(p)).map(|(p, _)| p.clone()).or_else(|| self.found.all(Part::Lora).iter().find(|p| karina(p)).cloned())
     }
 
-    /// Makes a video for one of the MiniMax H3 LoRAs: plans the prompt from the LoRA, the
-    /// Character and the user's words, draws the first frame with Krea 2, the Character and the
-    /// Karina LoRA, then makes the video with the LoRA. The Generate button is not changed.
-    fn make_video_for(&mut self, _ctx: &egui::Context, lora: PathBuf) {
+    /// A part of the random video idea, drawn from one of the built-in lists (or the user's
+    /// own list of that name). An entry is not drawn again until all have had their turn.
+    fn draw_video_list(&mut self, name: &str) -> String {
+        self.lists.draw(&format!("__{name}__"), new_seed()).map(|d| d.text).unwrap_or_default()
+    }
+
+    /// Throws the dice for the whole random video idea: action, place, camera and look.
+    fn roll_video_idea(&mut self) {
+        self.video_idea.action = self.draw_video_list("nsfw_acts");
+        self.video_idea.place = self.draw_video_list("nsfw_places");
+        self.video_idea.shot = self.draw_video_list("nsfw_shots");
+        self.video_idea.look = self.draw_video_list("nsfw_looks");
+    }
+
+    /// Throws the dice for one part of the idea: 0 action, 1 place, 2 camera, 3 look.
+    fn roll_video_part(&mut self, part: usize) {
+        let list = ["nsfw_acts", "nsfw_places", "nsfw_shots", "nsfw_looks"][part.min(3)];
+        let drawn = self.draw_video_list(list);
+        match part {
+            0 => self.video_idea.action = drawn,
+            1 => self.video_idea.place = drawn,
+            2 => self.video_idea.shot = drawn,
+            _ => self.video_idea.look = drawn,
+        }
+    }
+
+    /// The entries of one of the video lists, for the VIDEO pane's menus.
+    fn video_list_entries(&self, name: &str) -> Vec<String> {
+        self.lists.text(name).map(|text| lists::entries(&text).into_iter().map(String::from).collect()).unwrap_or_default()
+    }
+
+    /// Makes sure the video's LoRA choice is on for the action of the idea, when it is set to
+    /// Auto: the LoRA whose name is for the action is turned on, other action LoRAs are turned
+    /// off, and LoRAs that change the look, the motion or the speed stay as they are. Returns
+    /// the action of the LoRA in use, for the writer.
+    fn pick_video_lora(&mut self, action: &str) -> Option<String> {
+        let loras = self.found.all(Part::H3Lora).to_vec();
+        if let Some(lora) = self.settings.h3_video_lora.clone().filter(|p| loras.contains(p)) {
+            if !self.settings.h3_loras.iter().any(|(p, s)| *p == lora && *s > 0.0) {
+                self.settings.h3_loras.push((lora.clone(), 1.0));
+                self.save_settings();
+            }
+            return models::h3_concept(&lora);
+        }
+        // Auto: the LoRA made for the action of the idea, if one is there; other action LoRAs
+        // go off either way, so an action the idea does not show is not pulled into the video.
+        let matched: Vec<PathBuf> = loras.iter().filter(|p| models::h3_concept(p).is_some_and(|c| models::h3_concept_matches(&c, action))).cloned().collect();
+        let before = self.settings.h3_loras.clone();
+        self.settings.h3_loras.retain(|(p, _)| !matched.contains(p) && models::h3_concept(p).is_none());
+        for p in &matched {
+            self.settings.h3_loras.push((p.clone(), 1.0));
+        }
+        if self.settings.h3_loras != before {
+            self.save_settings();
+        }
+        matched.first().and_then(|p| models::h3_concept(p))
+    }
+
+    /// The few-step (turbo) LoRA that suits the video: on Ref2VA one that is not FL2VA-only, on
+    /// FL2VA one that was not made for Ref2VA. The one in use first, then the first found.
+    fn video_turbo(&self) -> Option<PathBuf> {
+        let ref2va = self.h3_uses_ref2va();
+        let suits = |p: &PathBuf| models::quick(p).is_some() && if ref2va { !models::h3_fl2va_turbo(p) } else { !models::h3_ref2va_trained(p) };
+        let active = self.settings.h3_loras.iter().filter(|(_, s)| *s > 0.0).map(|(p, _)| p).find(|p| suits(p));
+        active.cloned().or_else(|| self.found.all(Part::H3Lora).iter().find(|p| suits(p)).cloned())
+    }
+
+    /// Turns on the turbo LoRA that suits the video when none is on, so it takes 8 steps
+    /// instead of 20. PinkCherry's and larryvrh's are for FL2VA; Ref2VA has its own.
+    fn ensure_video_turbo(&mut self) {
+        let ref2va = self.h3_uses_ref2va();
+        let active = self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::quick(p).is_some() && !(ref2va && models::h3_fl2va_turbo(p)));
+        if active {
+            return;
+        }
+        let all = self.found.all(Part::H3Lora).to_vec();
+        let suits = |p: &PathBuf| models::quick(p).is_some() && if ref2va { !models::h3_fl2va_turbo(p) } else { !models::h3_ref2va_trained(p) };
+        if let Some(turbo) = all.iter().find(|p| suits(p)).cloned() {
+            self.settings.h3_loras.push((turbo, 1.0));
+            self.save_settings();
+        }
+    }
+
+    /// Makes a video from an idea of the VIDEO pane: the writer plans the prompt, Krea 2 draws
+    /// the first frame with the Character and the aespa Karina LoRA, then MiniMax H3 makes the
+    /// video with the video LoRAs. The Generate button is not changed.
+    fn make_video(&mut self, idea: &VideoIdea) {
         self.notice = None;
         if !matches!(self.stage, Stage::Idle) {
             self.notice = Some("Wait until the current one is finished.".into());
@@ -1434,18 +1558,6 @@ impl App {
         }
         if !self.video() {
             return;
-        }
-        if !self.found.all(Part::H3Lora).iter().any(|p| *p == lora) {
-            self.notice = Some("That LoRA is not one of MiniMax H3's.".into());
-            return;
-        }
-        // The LoRA is on for the video, beside any others already on.
-        if !self.settings.h3_loras.iter().any(|(p, s)| *p == lora && *s > 0.0) {
-            match self.settings.h3_loras.iter_mut().find(|(p, _)| *p == lora) {
-                Some(entry) => entry.1 = 1.0,
-                None => self.settings.h3_loras.push((lora.clone(), 1.0)),
-            }
-            self.save_settings();
         }
         // The first frame is drawn by Krea 2 with the Character and the Karina LoRA.
         if !Family::Krea2.parts().iter().all(|p| self.chosen(*p).is_some()) {
@@ -1461,22 +1573,43 @@ impl App {
             self.notice = Some("Planning the prompt needs a model that writes, such as the Krea 2 text encoder.".into());
             return;
         };
-        // The writer's idea: the person of the Character panel, the user's own words, and what
-        // the LoRA is for.
+        // The LoRA for the action is turned on (unless a LoRA was picked by hand).
+        let matched = self.pick_video_lora(&idea.action);
+        // The writer's idea: the person of the Character panel, the rolled idea, the user's own
+        // words, and what the action LoRAs are for.
         let who = Character { on: self.has_person(), ..self.settings.character.clone() };
         let person = who.words("", false, self.outfit(), true);
-        let idea = words::plain(&self.prompt);
-        let lora_name = models::name(&lora);
-        let concept = models::h3_concept(&lora);
+        let scene = idea.words();
+        // The user's own words are the idea too; a prompt the writer wrote for an earlier video
+        // is not.
+        let own = if self.enhanced.as_ref() == Some(&self.prompt) { String::new() } else { words::plain(&self.prompt) };
         let mut brief = String::new();
         if !person.trim().is_empty() {
             brief.push_str(&format!("The subject: {}. ", person.trim()));
         }
-        if !idea.trim().is_empty() {
-            brief.push_str(&format!("The idea: {}. ", idea.trim()));
+        if !scene.trim().is_empty() {
+            brief.push_str(&format!("The scene: {}. ", scene.trim()));
         }
-        if let Some(c) = &concept {
-            brief.push_str(&format!("The video LoRA '{}' is for this: {}. ", lora_name, c));
+        if !own.trim().is_empty() {
+            brief.push_str(&format!("The idea: {}. ", own.trim()));
+        }
+        let mut concepts: Vec<String> = Vec::new();
+        for (p, s) in &self.settings.h3_loras {
+            if *s > 0.0 {
+                if let Some(c) = models::h3_concept(p) {
+                    if !concepts.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+                        concepts.push(c);
+                    }
+                }
+            }
+        }
+        if let Some(c) = &matched {
+            if !concepts.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                concepts.push(c.clone());
+            }
+        }
+        if !concepts.is_empty() {
+            brief.push_str(&format!("The video LoRA is for this: {}. ", concepts.join("; ")));
         }
         if brief.trim().is_empty() {
             brief = "A single continuous shot of the subject.".into();
@@ -1484,9 +1617,11 @@ impl App {
         let fallback = format!(
             "One continuous live-action shot of {}{}.",
             if person.trim().is_empty() { "the subject".to_string() } else { person.trim().to_string() },
-            concept.map_or(String::new(), |c| format!(", showing {}", c)),
+            if scene.trim().is_empty() { String::new() } else { format!(", {}", scene.trim()) },
         );
-        self.video_plan = Some(VideoPlan { lora, previous: self.prompt.clone(), step: PlanStep::Planning { fallback } });
+        let what = matched.clone().or_else(|| self.settings.h3_video_lora.as_ref().map(|p| models::name(p))).unwrap_or_else(|| idea.action.clone());
+        let what = if what.trim().is_empty() { "the idea".to_string() } else { what };
+        self.video_plan = Some(VideoPlan { what, previous: self.prompt.clone(), step: PlanStep::Planning { fallback } });
         self.stage = Stage::Writing;
         self.idea = None;
         self.for_studio = false;
@@ -1530,8 +1665,6 @@ impl App {
             let trig = refmods::trigger_in(&karina).unwrap_or_else(|| "aespa_karina".into());
             self.settings.lora_triggers.insert(karina.clone(), trig);
         }
-        // The Character panel describes the person of the first frame.
-        self.settings.character.on = true;
         // A picture in the shape of the video, about 1 MP: the first frame is cropped to the video's shape.
         let video_size = self.settings.h3_size.filter(|&(w, h)| video::is_size(w, h)).map(|(w, h)| Size { w, h }).unwrap_or(Size { w: video::ZEN.0, h: video::ZEN.1 });
         let want = video_size.w as f32 / video_size.h as f32;
@@ -1556,7 +1689,7 @@ impl App {
         self.idea = None;
         self.turn = (1, 1);
         self.order = None;
-        self.video_plan = Some(VideoPlan { lora: plan.lora, previous: plan.previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } });
+        self.video_plan = Some(VideoPlan { what: plan.what, previous: plan.previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } });
         self.stage = Stage::Idle;
         self.generate();
     }
@@ -1586,38 +1719,46 @@ impl App {
         if self.h3_uses_ref2va() && self.h3_refs.is_empty() {
             self.add_identity_ref(ctx, file);
         }
+        // A turbo LoRA for the model the video runs on, when none is on: 8 steps instead of 20.
+        self.ensure_video_turbo();
+        self.follow_files();
         self.generate();
     }
 
-    /// The video pane on the right: pick one of the MiniMax H3 LoRAs and the app plans the
-    /// prompt, draws the first frame with Krea 2, the Character and the Karina LoRA, then makes
-    /// the video with the LoRA. The Generate button works as it always did.
+    /// The video pane on the right: rolls a random NSFW video idea and makes it. Each part of
+    /// the idea can be rolled again or picked from its list; the LoRA is matched to the action
+    /// or picked by hand. The Generate button works as it always did.
     fn video_panel(&mut self, ui: &mut egui::Ui) {
-        const GAP: f32 = 8.0;
+        if self.video_idea.empty() {
+            self.roll_video_idea();
+        }
         let idle = matches!(self.stage, Stage::Idle);
         let loras = self.found.all(Part::H3Lora).to_vec();
-        let mut chosen: Option<PathBuf> = None;
-        ui.label(RichText::new("VIDEO FOR A LORA").font(theme::black(20.0)));
-        ui.add_space(4.0);
-        ui.label(theme::muted("Pick a video LoRA: the app plans the prompt for it, draws the first frame with Krea 2, your Character and the aespa Karina LoRA, then makes the video with the LoRA. The Generate button stays as it is."));
-        ui.add_space(8.0);
-        let karina = self.karina_lora().map(|p| models::name(&p));
+        let mut idea = self.video_idea.clone();
+        let mut roll_all = false;
+        let mut reroll: Option<usize> = None;
+        let mut make_random = false;
+        let mut make_this = false;
+        let mut pick_lora: Option<Option<PathBuf>> = None;
         let mut character = self.settings.character.on;
+        let mut character_changed = false;
+
+        ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
+        ui.add_space(4.0);
+        ui.label(theme::muted("Rolls an idea for an adult video, plans the prompt, draws the first frame with Krea 2, your Character and the aespa Karina LoRA, then makes the video with your video model and LoRA. The Generate button stays as it is."));
+        ui.add_space(8.0);
+        let big = ui.add_enabled(idle, egui::Button::new(RichText::new("Make random video").color(theme::INK)).fill(theme::YELLOW).min_size(Vec2::new(ui.available_width(), 38.0)));
+        if big.on_hover_text("Rolls a new idea and makes it: the prompt, the first frame, then the video").clicked() {
+            make_random = true;
+        }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(theme::muted("Character:"));
-            if switch(ui, &mut character, idle, "Character", "Character").changed() {
-                self.settings.character.on = character;
-                self.save_settings();
+            if action(ui, &icons::SHUFFLE, "New idea", idle).on_hover_text("Rolls a new action, place, camera and look without making it yet").clicked() {
+                roll_all = true;
             }
-            ui.label(theme::muted(if self.settings.character.on { "in the first frame" } else { "off: only the prompt" }));
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::muted("First frame:"));
-            ui.label(match &karina {
-                Some(k) => format!("Krea 2 with {k}"),
-                None => "Krea 2 (the aespa Karina LoRA is missing)".into(),
-            })
-            .on_hover_text("The picture LoRAs are in models/krea_lora; their trigger words go into the picture prompt.");
+            if action(ui, &icons::PLAY, "Make this idea", idle).on_hover_text("Makes the video from the idea shown here").clicked() {
+                make_this = true;
+            }
         });
         if let Some(plan) = &self.video_plan {
             ui.add_space(6.0);
@@ -1625,52 +1766,151 @@ impl App {
                 PlanStep::Planning { .. } => "writing the prompt…",
                 PlanStep::FirstFrame { .. } => "drawing the first frame…",
             };
-            ui.label(theme::muted(format!("For {}: {what}", models::name(&plan.lora))));
+            ui.label(theme::muted(format!("For {}: {what}", plan.what)));
         } else if !idle {
             ui.add_space(6.0);
             ui.label(theme::muted("Working…"));
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.separator();
-        if loras.is_empty() {
-            ui.add_space(8.0);
-            ui.label(theme::muted("No MiniMax H3 LoRAs yet. Put them in models/minimax_lora or models/h3/loras."));
-            return;
-        }
-        egui::ScrollArea::vertical().id_salt("video loras").auto_shrink(false).show(ui, |ui| {
-            for lora in &loras {
-                let active = self.settings.h3_loras.iter().any(|(p, s)| p == lora && *s > 0.0);
-                let trigger = self.settings.lora_triggers.get(lora).cloned().or_else(|| refmods::trigger_in(lora)).unwrap_or_default();
-                egui::Frame::new().fill(theme::RAISED).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let hint = format!("Plan the prompt, draw the first frame with Krea 2, the Character and the Karina LoRA, then make the video with {}.", models::name(lora));
-                            let r = ui.add_enabled(idle, egui::Button::new(RichText::new("Make video").color(theme::INK)).fill(theme::YELLOW));
-                            if r.on_hover_text(hint).clicked() {
-                                chosen = Some(lora.clone());
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(models::name(lora)).strong()).truncate());
-                                if active {
-                                    ui.label(theme::muted("on"));
+        ui.add_space(4.0);
+
+        // Each part of the idea: a dice for another one, and a menu of all entries.
+        let lists = [("Action", "nsfw_acts"), ("Place", "nsfw_places"), ("Camera", "nsfw_shots"), ("Look", "nsfw_looks")];
+        for (i, (label, list)) in lists.into_iter().enumerate() {
+            let entries = self.video_list_entries(list);
+            let value = match i {
+                0 => &mut idea.action,
+                1 => &mut idea.place,
+                2 => &mut idea.shot,
+                _ => &mut idea.look,
+            };
+            line(ui, label, |ui| {
+                ui.horizontal(|ui| {
+                    if icon_button(ui, "Another one", &icons::DICE).clicked() {
+                        reroll = Some(i);
+                    }
+                    let text = if value.trim().is_empty() { "None (the list is empty)" } else { value.as_str() };
+                    let button = dropdown(ui, text, if value.trim().is_empty() { theme::MUTED } else { theme::TEXT });
+                    let mut picked: Option<String> = None;
+                    egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
+                        ui.set_width(440.0);
+                        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for e in &entries {
+                                if choice_row(ui, e, "", *e == *value).clicked() {
+                                    picked = Some(e.clone());
+                                    ui.close();
                                 }
-                            });
+                            }
                         });
                     });
-                    let concept = models::h3_concept(lora);
-                    let about = match (&concept, trigger.trim().is_empty()) {
-                        (Some(c), true) => format!("Shows: {c}"),
-                        (Some(c), false) => format!("Shows: {c} · trigger: {trigger}"),
-                        (None, true) => "Changes the look, the motion or the speed".into(),
-                        (None, false) => format!("Trigger: {trigger}"),
-                    };
-                    ui.label(theme::muted(about));
+                    if let Some(e) = picked {
+                        *value = e;
+                    }
                 });
-                ui.add_space(GAP);
-            }
+            });
+        }
+        let phrase = idea.words();
+        if !phrase.is_empty() {
+            ui.add_space(4.0);
+            ui.label(theme::muted(format!("Idea: {phrase}.")));
+        }
+        ui.add_space(6.0);
+
+        // The LoRA: matched to the action, or picked by hand.
+        let by_hand = self.settings.h3_video_lora.clone().filter(|p| loras.contains(p));
+        let matched = if by_hand.is_none() {
+            loras.iter().find(|p| models::h3_concept(p).is_some_and(|c| models::h3_concept_matches(&c, &idea.action))).cloned()
+        } else {
+            None
+        };
+        line(ui, "LoRA", |ui| {
+            let (text, ink) = match (&by_hand, &matched) {
+                (Some(p), _) => (models::name(p), theme::TEXT),
+                (None, Some(p)) => (format!("Auto: {}", models::name(p)), theme::TEXT),
+                (None, None) => ("Auto: none matches the action".to_string(), theme::MUTED),
+            };
+            let button = dropdown(ui, &text, ink);
+            egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
+                ui.set_width(420.0);
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if choice_row(ui, "Auto (match the action)", "", by_hand.is_none()).clicked() {
+                        pick_lora = Some(None);
+                        ui.close();
+                    }
+                    for l in &loras {
+                        let about = models::h3_concept(l).map_or_else(|| "look, motion or speed".to_string(), |c| format!("action: {c}"));
+                        if choice_row(ui, &models::name(l), &about, by_hand.as_ref() == Some(l)).clicked() {
+                            pick_lora = Some(Some(l.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+            });
         });
-        if let Some(lora) = chosen {
-            self.make_video_for(ui.ctx(), lora);
+        ui.label(theme::muted(match (&by_hand, &matched) {
+            (Some(_), _) => "The picked LoRA is turned on; other action LoRAs stay as they are.".to_string(),
+            (None, Some(p)) => format!("Turns on {} for this action; other action LoRAs go off.", models::name(p)),
+            (None, None) => "No LoRA is for this action, so no action LoRA is used; look and motion LoRAs stay as they are.".to_string(),
+        }));
+        ui.add_space(6.0);
+
+        // The first frame: Krea 2 with the Character and the Karina LoRA.
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Character:"));
+            if switch(ui, &mut character, idle, "Character", "Character").changed() {
+                character_changed = true;
+            }
+            ui.label(theme::muted(if character { "in the first frame" } else { "off: only the prompt" }));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::muted("First frame:"));
+            ui.label(match self.karina_lora().map(|p| models::name(&p)) {
+                Some(k) => format!("Krea 2 with {k}"),
+                None => "Krea 2 (the aespa Karina LoRA is missing)".into(),
+            })
+            .on_hover_text("The picture LoRAs are in models/krea_lora; their trigger words go into the picture prompt.");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::muted("Turbo:"));
+            ui.label(match self.video_turbo() {
+                Some(t) => format!("{} (8 steps)", models::name(&t)),
+                None => format!("none found, {} steps", self.steps),
+            })
+            .on_hover_text("A few-step (turbo) LoRA for your video model is turned on for the video when none is on: 8 steps instead of 20.");
+        });
+        if loras.is_empty() {
+            ui.add_space(4.0);
+            ui.label(theme::muted("No MiniMax H3 LoRAs yet. Put them in models/minimax_lora or models/h3/loras."));
+        }
+
+        // Changes are kept after the panel, so the lists can be drawn into and the idea stored.
+        if character_changed {
+            self.settings.character.on = character;
+            self.save_settings();
+        }
+        if roll_all {
+            self.roll_video_idea();
+        }
+        if let Some(i) = reroll {
+            self.roll_video_part(i);
+        }
+        if idea != self.video_idea {
+            self.video_idea = idea.clone();
+        }
+        if let Some(l) = pick_lora {
+            self.settings.h3_video_lora = l;
+            self.save_settings();
+        }
+        if make_random {
+            self.roll_video_idea();
+            let idea = self.video_idea.clone();
+            self.make_video(&idea);
+        } else if make_this {
+            let idea = self.video_idea.clone();
+            self.make_video(&idea);
         }
     }
 
@@ -3703,7 +3943,7 @@ impl App {
                         }
                     }
                     if plan_frame {
-                        if let Some(VideoPlan { lora: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } }) = self.video_plan.take() {
+                        if let Some(VideoPlan { what: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } }) = self.video_plan.take() {
                             self.settings.enhance = was_enhance;
                             self.save_settings();
                             match made_file {
