@@ -18,6 +18,16 @@ const SMALL: u32 = 384;
 pub const LARGEST: u32 = 4096;
 /// So many of the pictures from before upscaling are kept, at some 20 MB each.
 const KEPT: usize = 10;
+/// So many of the newest clips keep their first frame as a full still (some 2 MB each).
+/// It is what the preview shows while the clip loads, so switching from clip to clip
+/// never draws an empty pane first.
+const POSTERS: usize = 24;
+
+/// Whether picture `i` is the first frame of a clip and among the newest `POSTERS` of them.
+fn poster_slot(pictures: &[Picture], i: usize) -> bool {
+    let clip = |p: &Picture| p.file.as_deref().is_some_and(crate::video::has_file);
+    pictures.get(i).is_some_and(clip) && pictures[..=i].iter().filter(|p| clip(p)).count() <= POSTERS
+}
 
 #[derive(Default)]
 pub struct Picture {
@@ -132,8 +142,11 @@ impl Gallery {
     pub fn show(&mut self, i: usize) {
         self.shown = Some(i);
         // One large picture on the graphics card is enough: the model needs the rest.
+        // The first frames of the newest clips stay, as the poster the preview shows
+        // until the clip itself is read back.
+        let posters: Vec<bool> = (0..self.pictures.len()).map(|n| poster_slot(&self.pictures, n)).collect();
         for (n, p) in self.pictures.iter_mut().enumerate() {
-            if n != i && p.file.is_some() {
+            if n != i && p.file.is_some() && !posters[n] {
                 (p.full, p.asked_full) = (None, false);
             }
         }
@@ -166,6 +179,9 @@ impl Gallery {
         while let Ok(r) = self.done.try_recv() {
             let at = self.pictures.iter().position(|p| p.file.as_ref() == Some(&r.file));
             let Some(i) = at else { continue };
+            let shown = self.shown == Some(i);
+            // A clip's poster is kept even while it is not shown, so coming back to it is instant.
+            let keep = shown || (r.full && poster_slot(&self.pictures, i));
             let p = &mut self.pictures[i];
             match r.content {
                 None => p.broken = true,
@@ -173,9 +189,11 @@ impl Gallery {
                     (p.prompt, p.size, p.seed, p.took, p.recipe) = (prompt, Some(size), seed, took, recipe);
                     if !r.full {
                         p.small = Some(texture);
-                    } else if self.shown == Some(i) {
+                    } else if keep {
                         p.full = Some(texture);
-                        self.back = back;
+                        if shown {
+                            self.back = back;
+                        }
                     }
                 }
             }
@@ -187,10 +205,17 @@ impl Gallery {
     }
 
     pub fn want_small(&mut self, i: usize) {
+        let poster = poster_slot(&self.pictures, i);
         let p = &mut self.pictures[i];
         if let (None, false, Some(f)) = (&p.small, p.asked_small, &p.file) {
             p.asked_small = true;
             let _ = self.small.send(f.clone());
+            // The first frame of a clip is also read in full, ahead of time, so a click on
+            // it shows that frame at once while the clip itself gets ready.
+            if poster && p.full.is_none() && !p.asked_full {
+                p.asked_full = true;
+                let _ = self.full.send(f.clone());
+            }
         }
     }
 
@@ -380,6 +405,41 @@ mod tests {
         assert_eq!((g.pictures.len(), g.shown), (1, Some(0)));
         g.throw_away(0).unwrap();
         assert!(!dir.join("2.png").exists() && g.pictures.is_empty() && g.shown.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_clips_first_frame_stays_as_its_poster() {
+        let dir = std::env::temp_dir().join(format!("gallery-posters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let texture = || ctx.load_texture("t", ColorImage::example(), TextureOptions::LINEAR);
+        for name in ["clip.png", "still.png"] {
+            crate::store::write_png(&dir.join(name), &[90; 32 * 16 * 3], 32, 16, "p", "", "").unwrap();
+        }
+        std::fs::write(dir.join("clip.mp4"), b"x").unwrap();
+        let mut g = Gallery::new(&ctx, dir.clone());
+        let clip = g.place_of(&dir.join("clip.png")).unwrap();
+        let still = g.place_of(&dir.join("still.png")).unwrap();
+        g.show(still);
+        g.pictures[clip].full = Some(texture());
+        g.pictures[still].full = Some(texture());
+        g.show(clip);
+        // The picture that is not shown lets go of its large copy.
+        assert!(g.pictures[clip].full.is_some());
+        assert!(g.pictures[still].full.is_none());
+        g.show(still);
+        assert!(g.pictures[clip].full.is_some(), "the clip's poster stays");
+        g.pictures[still].full = Some(texture());
+        g.show(clip);
+        assert!(g.pictures[still].full.is_none());
+        g.show(still);
+        assert!(g.pictures[clip].full.is_some(), "the clip's poster stays for the way back");
+        // Asking for the thumbnail of a clip also fetches its full first frame.
+        let p = &mut g.pictures[clip];
+        (p.small, p.asked_small, p.full, p.asked_full) = (None, false, None, false);
+        g.want_small(clip);
+        assert!(g.pictures[clip].asked_small && g.pictures[clip].asked_full);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
