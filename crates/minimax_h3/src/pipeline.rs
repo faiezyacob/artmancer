@@ -10,7 +10,7 @@ use crate::audio_vae::AudioVae;
 use crate::dit::{Dit, ForwardInput, Keyframe, Reference};
 use crate::longtake;
 use crate::sampling::{audio_sigma, euler_step, schedule};
-use crate::text::{H3Picture, Text};
+use crate::text::{Condition, H3Picture, Text};
 use crate::vae_video::{VideoVaeDecoder, VideoVaeEncoder};
 
 pub const TEXT_ENCODER: &str = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
@@ -76,6 +76,39 @@ pub struct Request<'a> {
     pub references: &'a [RefPicture<'a>],
 }
 
+/// Which text conditioning each LongTake clip needs, as a job per distinct conditioning: the
+/// prompt block, whether the first frame picture is shown to the text encoder, and whether the
+/// last frame picture is. Clips with the same block and the same pictures share one job, so a
+/// simple prompt is encoded once for every clip. With reference pictures the text encoder sees
+/// only those, the same in every clip.
+fn text_jobs(
+    clips: &[longtake::ClipPlan],
+    blocks: &[String],
+    has_first: bool,
+    has_last: bool,
+    has_refs: bool,
+) -> (Vec<(String, bool, bool)>, Vec<usize>) {
+    let no_refs = !has_refs;
+    let mut jobs: Vec<(String, bool, bool)> = Vec::new();
+    let mut keys: Vec<(usize, bool, bool)> = Vec::new();
+    let mut of_clip = Vec::with_capacity(clips.len());
+    for c in clips {
+        let first_clip = c.index == 0;
+        let last_clip = c.index + 1 == clips.len();
+        let key = (c.index.min(blocks.len() - 1), no_refs && first_clip && has_first, no_refs && last_clip && has_last);
+        let at = match keys.iter().position(|k| *k == key) {
+            Some(at) => at,
+            None => {
+                jobs.push((blocks[key.0].clone(), key.1, key.2));
+                keys.push(key);
+                jobs.len() - 1
+            }
+        };
+        of_clip.push(at);
+    }
+    (jobs, of_clip)
+}
+
 /// A long video made in clips with ComfyUI-H3-LongTake's clip chain.
 pub struct LongRequest<'a> {
     /// Prompt blocks separated by a line of `---` or `***`; the last block repeats.
@@ -107,6 +140,8 @@ pub enum Phase {
     /// Reading something from the disk: its name, and how much of it is there.
     Loading(&'static str, f32),
     Step { done: usize, of: usize },
+    /// LongTake: the clip being made, from 1, and how many clips the video has.
+    Clip { index: usize, of: usize },
 }
 
 /// The frames a request really makes: 17k + 5, and at least 5.
@@ -249,6 +284,49 @@ impl Engine {
         Ok(latents)
     }
 
+    /// Encodes the text conditioning for each job, loading the 27 GB text encoder once. A job is
+    /// a prompt, and whether the first and last frame pictures are shown to the text encoder
+    /// (they are not when there are reference pictures). With reference pictures the text encoder
+    /// sees those as `<Picture 1..>` and the keyframes only act as latent conditions, as H3's own
+    /// Ref2VA tokenizer does; without them it sees the keyframe pictures.
+    fn encode_texts(
+        &self,
+        jobs: &[(String, bool, bool)],
+        references: &[RefPicture],
+        first: Option<&[u8]>,
+        last: Option<&[u8]>,
+        width: usize,
+        height: usize,
+        tell: &mut impl FnMut(Phase),
+    ) -> candle_core::Result<Vec<Condition>> {
+        tell(Phase::Loading("the text encoder", 0.0));
+        let text = Text::load(&self.text_encoder, crate::TOKENIZER_JSON, &self.device)?;
+        let prefix = identity_prefix(references);
+        let mut out = Vec::with_capacity(jobs.len());
+        for (prompt, has_first, has_last) in jobs {
+            let mut pictures: Vec<H3Picture> = Vec::new();
+            if references.is_empty() {
+                for (shown, rgb) in [(has_first, first), (has_last, last)] {
+                    if *shown {
+                        let rgb = rgb.ok_or_else(|| candle_core::Error::msg("a keyframe picture is missing"))?;
+                        if rgb.len() != width * height * 3 {
+                            candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), width * height * 3)
+                        }
+                        pictures.push(H3Picture { width, height, rgb });
+                    }
+                }
+            } else {
+                for r in references {
+                    pictures.push(H3Picture { width: r.width, height: r.height, rgb: r.rgb });
+                }
+            }
+            out.push(text.encode(&format!("{prefix}{prompt}"), &pictures)?);
+        }
+        drop(text);
+        self.device.synchronize()?;
+        Ok(out)
+    }
+
     /// Makes one clip. `stopped` is asked between steps; when it says yes, the clip is dropped and
     /// `None` is returned. On the first call the text encoder, the DiT and the VAE are read from disk.
     pub fn generate(
@@ -266,7 +344,9 @@ impl Engine {
             keyframes.push((frames.saturating_sub(1), rgb));
         }
         let reference_latents = self.encode_references(req.references, &mut tell)?;
-        let Some(made) = self.generate_clip(req.prompt, req.width, req.height, req.frames, req.steps, req.seed, &keyframes, req.references, &reference_latents, None, &mut tell, &mut stopped)? else {
+        let jobs = [(req.prompt.to_string(), req.first.is_some(), req.last.is_some())];
+        let conditions = self.encode_texts(&jobs, req.references, req.first, req.last, req.width, req.height, &mut tell)?;
+        let Some(made) = self.generate_clip(&conditions[0], req.width, req.height, req.frames, req.steps, req.seed, &keyframes, &reference_latents, None, &mut tell, &mut stopped)? else {
             return Ok(None);
         };
         Ok(Some(made.clip))
@@ -297,6 +377,26 @@ impl Engine {
         // The identity references are encoded once and given to every clip.
         let reference_latents = self.encode_references(req.references, &mut tell)?;
 
+        // Each clip's keyframe pictures: the first frame on clip 0, the last frame on the last clip.
+        let mut clip_keyframes: Vec<Vec<(usize, &[u8])>> = Vec::with_capacity(clips.len());
+        for c in &clips {
+            let mut keyframes: Vec<(usize, &[u8])> = Vec::new();
+            if c.index == 0 {
+                if let Some(rgb) = req.first {
+                    keyframes.push((0, rgb));
+                }
+            }
+            if c.index + 1 == clips.len() {
+                if let Some(rgb) = req.last {
+                    keyframes.push((c.frames.saturating_sub(1), rgb));
+                }
+            }
+            clip_keyframes.push(keyframes);
+        }
+        // The text conditioning is read once for every clip that needs the same one.
+        let (jobs, job_of_clip) = text_jobs(&clips, &blocks, req.first.is_some(), req.last.is_some(), !req.references.is_empty());
+        let conditions = self.encode_texts(&jobs, req.references, req.first, req.last, req.width, req.height, &mut tell)?;
+
         let mut all_frames: Vec<Vec<u8>> = Vec::with_capacity(total_frames);
         let mut all_audio: Option<Vec<i16>> = self.audio_vae.as_ref().map(|_| Vec::new());
         let mut prev_video: Option<Tensor> = None;
@@ -307,25 +407,24 @@ impl Engine {
             if stopped() {
                 return Ok(None);
             }
-            let first_clip = c.index == 0;
-            let last_clip = c.index + 1 == clips.len();
-            let mut keyframes: Vec<(usize, &[u8])> = Vec::new();
-            if first_clip {
-                if let Some(rgb) = req.first {
-                    keyframes.push((0, rgb));
-                }
-            }
-            if last_clip {
-                if let Some(rgb) = req.last {
-                    keyframes.push((c.frames.saturating_sub(1), rgb));
-                }
-            }
-            let block = blocks[c.index.min(blocks.len() - 1)].as_str();
+            tell(Phase::Clip { index: c.index + 1, of: clips.len() });
             let anchor = match (prev_video.as_ref(), prev_audio.as_ref()) {
                 (Some(video), Some(audio)) => Some(Anchor { video, audio, audio_frames: audio.dim(3)? }),
                 _ => None,
             };
-            let Some(made) = self.generate_clip(block, req.width, req.height, c.frames, req.steps, req.seed.wrapping_add(c.index as u64), &keyframes, req.references, &reference_latents, anchor, &mut tell, &mut stopped)? else {
+            let Some(made) = self.generate_clip(
+                &conditions[job_of_clip[c.index]],
+                req.width,
+                req.height,
+                c.frames,
+                req.steps,
+                req.seed.wrapping_add(c.index as u64),
+                &clip_keyframes[c.index],
+                &reference_latents,
+                anchor,
+                &mut tell,
+                &mut stopped,
+            )? else {
                 return Ok(None);
             };
             let Generated { clip, video, audio } = made;
@@ -369,18 +468,18 @@ impl Engine {
         Ok(Some(Clip { width: req.width, height: req.height, frames: all_frames, audio: all_audio }))
     }
 
-    /// One clip: prompt, keyframe pictures and optional clean head anchor from the previous clip.
+    /// One clip: its text conditioning, keyframe pictures and optional clean head anchor from
+    /// the previous clip. The conditioning is made once by the caller for all clips alike.
     #[allow(clippy::too_many_arguments)]
     fn generate_clip(
         &mut self,
-        prompt: &str,
+        cond: &Condition,
         width: usize,
         height: usize,
         frames_asked: usize,
         steps: usize,
         seed: u64,
         keyframe_pictures: &[(usize, &[u8])],
-        references: &[RefPicture],
         reference_latents: &[Tensor],
         anchor: Option<Anchor<'_>>,
         tell: &mut impl FnMut(Phase),
@@ -389,43 +488,20 @@ impl Engine {
         if !width.is_multiple_of(32) || !height.is_multiple_of(32) {
             candle_core::bail!("the sides must be multiples of 32, not {width} x {height}")
         }
-        if references.len() != reference_latents.len() {
-            candle_core::bail!("{} reference pictures but {} reference latents", references.len(), reference_latents.len())
-        }
         let frames = clip_frames(frames_asked);
         let (latent_t, audio_t) = (latent_frames(frames), (frames as f64 / FPS as f64 * 40.0).round() as usize);
         let (lat_h, lat_w) = (height / 16, width / 16);
 
-        // 1. the prompt, read from disk then dropped. With reference pictures the text encoder
-        // sees those as <Picture 1..> and the keyframes only act as latent conditions, as H3's
-        // own Ref2VA tokenizer does; without them it sees the keyframe pictures.
-        tell(Phase::Loading("the text encoder", 0.0));
-        let text = Text::load(&self.text_encoder, crate::TOKENIZER_JSON, &self.device)?;
-        let mut pictures: Vec<H3Picture> = Vec::new();
-        let mut keyframe_roles: Vec<usize> = Vec::new();
-        for &(frame_index, rgb) in keyframe_pictures {
-            if rgb.len() != width * height * 3 {
-                candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), width * height * 3)
-            }
-            if references.is_empty() {
-                pictures.push(H3Picture { width, height, rgb });
-            }
-            keyframe_roles.push(frame_index);
-        }
-        for r in references {
-            pictures.push(H3Picture { width: r.width, height: r.height, rgb: r.rgb });
-        }
-        let prompt = format!("{}{prompt}", identity_prefix(references));
-        let cond = text.encode(&prompt, &pictures)?;
-        drop(text);
-        self.device.synchronize()?;
-
-        // 2. keyframe pictures become latent conditions through the video VAE encoder
+        // 1. keyframe pictures become latent conditions through the video VAE encoder
         let mut keyframes: Vec<Tensor> = Vec::new();
+        let keyframe_roles: Vec<usize> = keyframe_pictures.iter().map(|&(frame_index, _)| frame_index).collect();
         if !keyframe_roles.is_empty() {
             tell(Phase::Loading("the keyframe encoder", 0.0));
             let encoder = VideoVaeEncoder::load(&self.vae, &self.device)?;
             for &(_, rgb) in keyframe_pictures {
+                if rgb.len() != width * height * 3 {
+                    candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), width * height * 3)
+                }
                 // [1, 24, 1, H/16, W/16] -> [24, 1, H/16, W/16], as the DiT's keyframe rows take it.
                 keyframes.push(encoder.encode_frame(rgb, width, height)?.squeeze(0)?);
             }
@@ -607,5 +683,33 @@ mod tests {
         let wrong = Tensor::zeros((1, 24, 2, 3, 2), DType::F32, &dev)?;
         assert!(replace_video_head(Tensor::zeros((1, 24, 4, 2, 2), DType::F32, &dev)?, &wrong).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn clips_with_the_same_prompt_share_one_text_conditioning() {
+        let clips = longtake::plan(20 * 24, longtake::CLIP_FRAMES, longtake::CONTEXT_FRAMES).unwrap();
+        assert_eq!(clips.len(), 4);
+        let simple = vec!["a woman walks on the beach".to_string()];
+        // A simple prompt, no keyframes, no references: one job for all clips.
+        let (jobs, of_clip) = text_jobs(&clips, &simple, false, false, false);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(of_clip, vec![0, 0, 0, 0]);
+        // One block per clip: one job per distinct block, the last block repeating.
+        let blocks: Vec<String> = (0..2).map(|i| format!("block {i}")).collect();
+        let (jobs, of_clip) = text_jobs(&clips, &blocks, false, false, false);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(of_clip, vec![0, 1, 1, 1]);
+        // First and last frame pictures make clip 0 and the last clip their own jobs.
+        let (jobs, of_clip) = text_jobs(&clips, &simple, true, true, false);
+        assert_eq!(of_clip, vec![0, 1, 1, 2]);
+        assert_eq!(jobs.len(), 3);
+        assert_eq!((jobs[0].1, jobs[0].2), (true, false));
+        assert_eq!((jobs[1].1, jobs[1].2), (false, false));
+        assert_eq!((jobs[2].1, jobs[2].2), (false, true));
+        // With reference pictures the text encoder sees only those: one job again.
+        let (jobs, of_clip) = text_jobs(&clips, &simple, true, true, true);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(of_clip, vec![0, 0, 0, 0]);
+        assert_eq!((jobs[0].1, jobs[0].2), (false, false));
     }
 }

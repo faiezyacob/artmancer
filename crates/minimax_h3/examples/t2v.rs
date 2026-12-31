@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             |phase| match phase {
                 Phase::Loading(what, part) => eprintln!("loading {what} at {:.0}% ({:.1} s)", part * 100.0, t.elapsed().as_secs_f32()),
                 Phase::Step { done, of } => eprintln!("step {done}/{of} at {:.1} s", t.elapsed().as_secs_f32()),
+                Phase::Clip { index, of } => eprintln!("clip {index}/{of} at {:.1} s", t.elapsed().as_secs_f32()),
             },
             || false,
         )?

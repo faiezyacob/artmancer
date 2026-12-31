@@ -368,6 +368,8 @@ pub struct App {
     generated_pick: Option<Pick>,
     /// Whether `size` and `custom` hold MiniMax H3's choice rather than a picture model's.
     video_sized: bool,
+    /// LongTake: the clip being made, from 1, and how many the video has; `None` for other work.
+    clips: Option<(usize, usize)>,
 }
 
 impl App {
@@ -470,6 +472,7 @@ impl App {
             h3_refs: Vec::new(),
             generated_pick: None,
             video_sized: false,
+            clips: None,
         };
         app.worker.respect(app.settings.respects(), app.settings.respect_apps.clone());
         app.look();
@@ -1331,6 +1334,7 @@ impl App {
         self.drawer = None;
         self.preview = None;
         self.video = None;
+        self.clips = None;
         let order = Box::new(VideoOrder {
             backend: self.settings.backend,
             attention_mode: self.settings.attention_mode,
@@ -1990,12 +1994,17 @@ impl App {
             }
         }
         self.paint_count(p, rect);
-        let below = match (&self.stage, self.pace) {
+        let mut below: String = match (&self.stage, self.pace) {
             (Stage::Loading("the frames", _), _) => "Decoding the frames".into(),
             (Stage::Loading(..), _) => "Only when a model is used for the first time".into(),
             (Stage::Working(Progress::Step(_)), Some((_, left))) if left >= 1.0 => format!("About {left:.0} seconds left"),
             _ => String::new(),
         };
+        // A LongTake is made clip by clip: say which one is being made.
+        if let (Some((index, of)), Stage::Working(_) | Stage::Loading(..)) = (self.clips, &self.stage) {
+            let clip = format!("Clip {index} of {of}");
+            below = if below.is_empty() { clip } else { format!("{clip} · {below}") };
+        }
         let mut under = rect.left_bottom() + Vec2::new(0.0, 28.0);
         if matches!(self.stage, Stage::Loading(..)) && !self.settings.serious {
             let line = quips::at(self.quip, ui.input(|i| i.time));
@@ -3310,6 +3319,10 @@ impl App {
                     self.preview = Some(ctx.load_texture("preview", color, egui::TextureOptions::LINEAR));
                 }
                 News::Loading(what, part) => self.stage = Stage::Loading(what, part),
+                News::Clip { index, of } => {
+                    self.clips = Some((index, of));
+                    self.pace = None;
+                }
                 News::Progress(p) => {
                     let steps = self.making().1;
                     self.pace = match (p, self.pace) {
@@ -3373,6 +3386,7 @@ impl App {
                     self.stage = Stage::Idle;
                     self.making = None;
                     self.pace = None;
+                    self.clips = None;
                     if let Some(err) = error {
                         self.notice = Some(err);
                     } else if let Some(remark) = remark {
@@ -3430,6 +3444,8 @@ impl App {
                     }
                     self.preview = None;
                     self.stage = Stage::Idle;
+                    self.pace = None;
+                    self.clips = None;
                     self.blending = false;
                     self.studio.failed();
                     self.casting.clear();

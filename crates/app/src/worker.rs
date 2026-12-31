@@ -183,6 +183,8 @@ pub enum News {
     /// What is being read from the disk, and how much of it is, from 0 to 1.
     Loading(&'static str, f32),
     Progress(Progress),
+    /// LongTake: the clip being made, from 1, and how many clips the video has.
+    Clip { index: usize, of: usize },
     Preview(Preview),
     /// The upscaler is at work: how much is done, from 0 to 1.
     Upscaling(f32),
@@ -224,7 +226,7 @@ impl Worker {
         std::thread::spawn(move || {
             let tell = |n: News| {
                 // Another app may have opened or closed since the last steps: look again.
-                if matches!(n, News::Progress(_) | News::Loading(..)) {
+                if matches!(n, News::Progress(_) | News::Loading(..) | News::Clip { .. }) {
                     tell_watch.sync();
                 }
                 let _ = tell_out.send(n);
@@ -1766,6 +1768,7 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
     let on_phase = |phase| match phase {
         minimax_h3::pipeline::Phase::Loading(what, part) => tell(News::Loading(what, part)),
         minimax_h3::pipeline::Phase::Step { done, .. } => tell(News::Progress(Progress::Step(done))),
+        minimax_h3::pipeline::Phase::Clip { index, of } => tell(News::Clip { index, of }),
     };
     let clip = if let Some(s) = long_seconds {
         let request = minimax_h3::pipeline::LongRequest {
