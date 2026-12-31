@@ -181,6 +181,18 @@ impl AttentionMode {
     }
 }
 
+/// Which picture LoRA the VIDEO pane draws its first frame with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum FirstLora {
+    /// The picture LoRAs switched on in the sidebar, as they are.
+    #[default]
+    Sidebar,
+    /// No picture LoRA at all.
+    None,
+    /// One picture LoRA, with its trigger words.
+    One(PathBuf),
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -329,6 +341,8 @@ pub struct Settings {
     /// The video LoRA the VIDEO pane makes its random videos with. None lets it pick the one
     /// that fits the rolled action.
     pub h3_video_lora: Option<PathBuf>,
+    /// The picture LoRA the VIDEO pane draws its first frame with.
+    pub video_first_lora: FirstLora,
     /// Videos are made larger after MiniMax H3 is done, with RTX Video Super Resolution.
     pub h3_upscale: bool,
     /// How many times as large, from 2 to 4, or 0 before the first choice.

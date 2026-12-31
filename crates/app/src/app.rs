@@ -25,7 +25,7 @@ use crate::refmod_panel::{Act, RefModPanel};
 use crate::refmods::{self, RefMod};
 use crate::respect;
 use crate::sizes::{self, Size};
-use crate::store::{self, AttentionMode, BackendChoice, Length, Settings};
+use crate::store::{self, AttentionMode, BackendChoice, FirstLora, Length, Settings};
 use crate::studio::{self, Studio};
 use crate::styles::{self, Library, Picker, Shelf, Style};
 use crate::tasks::{self, Tasks, BUILT_IN};
@@ -238,6 +238,8 @@ enum PlanStep {
         was_enhance: bool,
         /// The picture size the user had, put back once the first frame is made.
         previous_size: Option<(u32, u32)>,
+        /// The picture LoRAs the user had, put back once the first frame is made.
+        previous_loras: Vec<(PathBuf, f64)>,
     },
 }
 
@@ -1657,6 +1659,15 @@ impl App {
         let picture = sizes::of_shape(shape)[0];
         let was_enhance = self.settings.enhance;
         let previous_size = self.settings.size;
+        // The first frame's picture LoRA: as switched on in the sidebar, none, or the one picked
+        // in the VIDEO pane.
+        let previous_loras = self.settings.loras.clone();
+        match &self.settings.video_first_lora {
+            FirstLora::Sidebar => {}
+            FirstLora::None => self.settings.loras.clear(),
+            FirstLora::One(p) if self.found.all(Part::Lora).contains(p) || previous_loras.iter().any(|(q, _)| q == p) => self.settings.loras = vec![(p.clone(), 1.0)],
+            FirstLora::One(_) => {}
+        }
         self.settings.enhance = false;
         self.settings.size = Some((picture.w, picture.h));
         self.settings.family = Family::Krea2;
@@ -1667,7 +1678,7 @@ impl App {
         self.idea = None;
         self.turn = (1, 1);
         self.order = None;
-        self.video_plan = Some(VideoPlan { what: plan.what, previous: plan.previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } });
+        self.video_plan = Some(VideoPlan { what: plan.what, previous: plan.previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size, previous_loras } });
         self.stage = Stage::Idle;
         self.generate();
     }
@@ -1718,12 +1729,13 @@ impl App {
         let mut make_random = false;
         let mut make_this = false;
         let mut pick_lora: Option<Option<PathBuf>> = None;
+        let mut pick_first: Option<FirstLora> = None;
         let mut character = self.settings.character.on;
         let mut character_changed = false;
 
         ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2 and your Character, then makes the video with your video model and LoRA. The Generate button stays as it is."));
+        ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2, the picture LoRA you pick and your Character, then makes the video with your video model and LoRA. The Generate button stays as it is."));
         ui.add_space(8.0);
         let big = ui.add_enabled(idle, egui::Button::new(RichText::new("Make random video").color(theme::INK)).fill(theme::YELLOW).min_size(Vec2::new(ui.available_width(), 38.0)));
         if big.on_hover_text("Rolls a new idea and makes it: the prompt, the first frame, then the video").clicked() {
@@ -1843,12 +1855,52 @@ impl App {
             }
             ui.label(theme::muted(if character { "in the first frame" } else { "off: only the prompt" }));
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::muted("First frame:"));
-            let picture_loras: Vec<String> = self.settings.loras.iter().filter(|(_, s)| *s > 0.0).map(|(p, _)| models::name(p)).collect();
-            ui.label(if picture_loras.is_empty() { "Krea 2, no picture LoRA on".to_string() } else { format!("Krea 2 with {}", picture_loras.join(", ")) })
-                .on_hover_text("The picture LoRAs on in the sidebar (models/krea_lora). Their trigger words go into the first frame's prompt.");
+        let mut picture_loras: Vec<PathBuf> = self.found.all(Part::Lora).to_vec();
+        for (p, _) in &self.settings.loras {
+            if !picture_loras.contains(p) {
+                picture_loras.push(p.clone());
+            }
+        }
+        let first_now = self.settings.video_first_lora.clone();
+        line(ui, "First frame", |ui| {
+            let text = match &first_now {
+                FirstLora::Sidebar => {
+                    let on: Vec<String> = self.settings.loras.iter().filter(|(_, s)| *s > 0.0).map(|(p, _)| models::name(p)).collect();
+                    if on.is_empty() { "Krea 2, sidebar LoRAs (none on)".to_string() } else { format!("Krea 2, sidebar: {}", on.join(", ")) }
+                }
+                FirstLora::None => "Krea 2, no LoRA".to_string(),
+                FirstLora::One(p) => format!("Krea 2 with {}", models::name(p)),
+            };
+            let button = dropdown(ui, &text, theme::TEXT).on_hover_text("The picture LoRA the first frame is drawn with (models/krea_lora). Its trigger words go into the picture prompt. The video's own LoRA is set above.");
+            egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
+                ui.set_width(420.0);
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if choice_row(ui, "Sidebar LoRAs (as switched on)", "", matches!(first_now, FirstLora::Sidebar)).clicked() {
+                        pick_first = Some(FirstLora::Sidebar);
+                        ui.close();
+                    }
+                    if choice_row(ui, "No picture LoRA", "", matches!(first_now, FirstLora::None)).clicked() {
+                        pick_first = Some(FirstLora::None);
+                        ui.close();
+                    }
+                    for l in &picture_loras {
+                        let trigger = self.settings.lora_triggers.get(l).cloned().or_else(|| refmods::trigger_in(l)).unwrap_or_default();
+                        let about = if trigger.trim().is_empty() { String::new() } else { format!("trigger: {trigger}") };
+                        if choice_row(ui, &models::name(l), &about, matches!(&first_now, FirstLora::One(p) if p == l)).clicked() {
+                            pick_first = Some(FirstLora::One(l.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+            });
         });
+        ui.label(theme::muted(match &first_now {
+            FirstLora::Sidebar => "The first frame uses the picture LoRAs switched on in the sidebar.",
+            FirstLora::None => "The first frame is drawn with Krea 2 alone, without a picture LoRA.",
+            FirstLora::One(_) => "The first frame uses the picked picture LoRA; the sidebar's are left alone for pictures.",
+        }));
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::muted("Turbo:"));
             ui.label(match self.video_turbo() {
@@ -1867,17 +1919,22 @@ impl App {
             self.settings.character.on = character;
             self.save_settings();
         }
+        // Picks made in the menus first, then the dice, so a roll is not put back to the old idea.
+        if idea != self.video_idea {
+            self.video_idea = idea.clone();
+        }
         if roll_all {
             self.roll_video_idea();
         }
         if let Some(i) = reroll {
             self.roll_video_part(i);
         }
-        if idea != self.video_idea {
-            self.video_idea = idea.clone();
-        }
         if let Some(l) = pick_lora {
             self.settings.h3_video_lora = l;
+            self.save_settings();
+        }
+        if let Some(f) = pick_first {
+            self.settings.video_first_lora = f;
             self.save_settings();
         }
         if make_random {
@@ -3921,8 +3978,9 @@ impl App {
                         }
                     }
                     if plan_frame {
-                        if let Some(VideoPlan { what: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } }) = self.video_plan.take() {
+                        if let Some(VideoPlan { what: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size, previous_loras } }) = self.video_plan.take() {
                             self.settings.enhance = was_enhance;
+                            self.settings.loras = previous_loras;
                             if let Some((w, h)) = previous_size {
                                 self.size = Size { w, h };
                                 self.settings.size = Some((w, h));
@@ -4018,8 +4076,9 @@ impl App {
                     // picture model, if the first frame was being drawn.
                     if let Some(plan) = self.video_plan.take() {
                         self.prompt = plan.previous;
-                        if let PlanStep::FirstFrame { was_enhance, previous_size, .. } = plan.step {
+                        if let PlanStep::FirstFrame { was_enhance, previous_size, previous_loras, .. } = plan.step {
                             self.settings.enhance = was_enhance;
+                            self.settings.loras = previous_loras;
                             if let Some((w, h)) = previous_size {
                                 self.size = Size { w, h };
                                 self.settings.size = Some((w, h));
