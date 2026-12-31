@@ -1326,8 +1326,20 @@ impl App {
     /// Whether the next MiniMax H3 video runs on the Ref2VA model: when identity pictures are
     /// given, or a loaded LoRA was trained on Ref2VA, and that model is there.
     fn h3_uses_ref2va(&self) -> bool {
-        self.family() == Family::MiniMaxH3
-            && self.chosen(Part::H3Ref).is_some()
+        if self.family() != Family::MiniMaxH3 {
+            return false;
+        }
+        // A model picked by hand decides on its own: a Ref2VA file runs on Ref2VA, an FL2VA file
+        // on FL2VA.
+        if let Some(p) = &self.settings.h3_pick {
+            if self.found.all(Part::H3Ref).contains(p) {
+                return true;
+            }
+            if self.found.all(Part::H3).contains(p) {
+                return false;
+            }
+        }
+        self.chosen(Part::H3Ref).is_some()
             && (!self.h3_refs.is_empty() || self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::h3_ref2va_trained(p)))
     }
 
@@ -1382,7 +1394,17 @@ impl App {
         // turbo LoRA does not suit it and is left out below.
         let ref_lora = self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::h3_ref2va_trained(p));
         let ref_model = self.chosen(Part::H3Ref).cloned();
-        let (model, ref2va) = if references.is_empty() && !ref_lora {
+        // A model picked by hand in the VIDEO pane or the sidebar runs as it is: a Ref2VA file
+        // on Ref2VA, an FL2VA file on FL2VA.
+        let picked = self.settings.h3_pick.as_ref().filter(|p| self.found.all(Part::H3).contains(p) || self.found.all(Part::H3Ref).contains(p)).cloned();
+        let (model, ref2va) = if let Some(p) = picked {
+            let is_ref = self.found.all(Part::H3Ref).contains(&p);
+            if !is_ref && !references.is_empty() {
+                self.notice = Some("Identity pictures need a Ref2VA model. Pick a Ref2VA model in the VIDEO pane, or take the identity pictures away.".into());
+                return;
+            }
+            (p, is_ref)
+        } else if references.is_empty() && !ref_lora {
             (model, false)
         } else if let Some(ref_model) = ref_model {
             (ref_model, true)
@@ -1837,13 +1859,30 @@ impl App {
         let ref2va_now = self.h3_uses_ref2va();
         let video_model = if ref2va_now { self.chosen(Part::H3Ref) } else { self.chosen(Part::H3) };
         let baked_turbo = video_model.is_some_and(|p| models::h3_baked_turbo(p));
+        let fl2va_files: Vec<PathBuf> = self.found.all(Part::H3).to_vec();
+        let ref2va_files: Vec<PathBuf> = self.found.all(Part::H3Ref).to_vec();
+        let mut pick_model: Option<(PathBuf, Part)> = None;
         if let Some(m) = video_model {
-            let (kind, why) = if ref2va_now {
-                ("Ref2VA", "Ref2VA, because identity pictures or a Ref2VA-trained LoRA are on. Pick the Ref2VA model in the sidebar.")
-            } else {
-                ("FL2VA", "FL2VA, because no identity pictures and no Ref2VA-trained LoRA are on.")
-            };
-            ui.label(theme::muted(format!("Video model: {} ({kind}{})", models::name(m), if baked_turbo { ", turbo baked in" } else { "" }))).on_hover_text(why);
+            line(ui, "Model", |ui| {
+                let kind = if ref2va_now { "Ref2VA" } else { "FL2VA" };
+                let text = format!("{} ({kind}{})", models::name(m), if baked_turbo { ", turbo baked in" } else { "" });
+                let button = dropdown(ui, &text, theme::TEXT).on_hover_text("The MiniMax H3 model the next video runs on. Pick one by hand to compare models: FL2VA models make the video from the first frame; Ref2VA models also take identity pictures and suit Ref2VA-trained LoRAs.");
+                egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
+                    ui.set_width(460.0);
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (files, part, tag) in [(&fl2va_files, Part::H3, "FL2VA"), (&ref2va_files, Part::H3Ref, "Ref2VA")] {
+                            for f in files {
+                                let about = if models::h3_baked_turbo(f) { format!("{tag}, turbo baked in (8 steps)") } else { tag.to_string() };
+                                if choice_row(ui, &models::name(f), &about, f == m).clicked() {
+                                    pick_model = Some((f.clone(), part));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                });
+            });
         }
         ui.add_space(8.0);
         let big = ui.add_enabled(idle, egui::Button::new(RichText::new("Make random video").color(theme::INK)).fill(theme::YELLOW).min_size(Vec2::new(ui.available_width(), 38.0)));
@@ -2067,6 +2106,12 @@ impl App {
         if let Some(f) = pick_first {
             self.settings.video_first_lora = f;
             self.save_settings();
+        }
+        if let Some((f, part)) = pick_model {
+            self.settings.h3_pick = Some(f.clone());
+            self.settings.files.insert(part, f);
+            self.save_settings();
+            self.follow_files();
         }
         if turbo_changed {
             self.settings.video_turbo = Some(turbo);
@@ -4366,6 +4411,10 @@ impl App {
             };
             let button = button.on_hover_text(models::name(&current));
             if let Some(f) = self.pick(&button, &all, Some(&current)) {
+                if matches!(part, Part::H3 | Part::H3Ref) {
+                    // Picking a video model in the sidebar is the same choice as in the VIDEO pane.
+                    self.settings.h3_pick = Some(f.clone());
+                }
                 self.settings.files.insert(part, f.clone());
                 self.remembered.insert(part, f);
                 self.save_settings();

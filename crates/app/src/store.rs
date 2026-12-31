@@ -369,6 +369,9 @@ pub struct Settings {
     /// The video LoRA the VIDEO pane makes its random videos with. None lets it pick the one
     /// that fits the rolled action.
     pub h3_video_lora: Option<PathBuf>,
+    /// The MiniMax H3 model picked by hand in the VIDEO pane (FL2VA or Ref2VA). None keeps the
+    /// automatic choice: FL2VA, or Ref2VA when identity pictures or a Ref2VA-trained LoRA are on.
+    pub h3_pick: Option<PathBuf>,
     /// The picture LoRA the VIDEO pane draws its first frame with.
     pub video_first_lora: FirstLora,
     /// Turns on a few-step (turbo) video LoRA for the VIDEO pane when none is on: 8 steps
