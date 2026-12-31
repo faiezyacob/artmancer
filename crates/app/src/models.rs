@@ -170,8 +170,12 @@ impl Family {
                 }
             }
             Family::QwenEdit2511 => (files.filter_map(quick).min().unwrap_or(4), 1.0),
-            // The turbo LoRA is not used, so it always takes the full 20 steps.
-            Family::MiniMaxH3 => (minimax_h3::pipeline::STEPS, 1.0),
+            // A few-step (turbo) LoRA, such as larryvrh's, makes the video in 8 steps or fewer;
+            // without one H3 takes its full 20.
+            Family::MiniMaxH3 => match files.filter_map(quick).min() {
+                Some(n) => (n, 1.0),
+                None => (minimax_h3::pipeline::STEPS, 1.0),
+            },
             Family::ZImage => {
                 let files: Vec<&Path> = files.collect();
                 let few = files.iter().filter_map(|f| quick(f)).min();
@@ -245,6 +249,44 @@ pub fn quick(file: &Path) -> Option<usize> {
         start[start.len() - digits..].parse().ok().filter(|n| (1..=16).contains(n))
     });
     before.or_else(|| ["turbo", "lightning", "distill", "dmd", "lcm"].iter().any(|w| name.contains(w)).then_some(8))
+}
+
+/// Whether this is a few-step (turbo, distilled) LoRA made for the FL2VA model only. Identity
+/// pictures run on Ref2VA, which has its own turbo LoRAs; a FL2VA one does not suit it.
+pub fn h3_fl2va_turbo(file: &Path) -> bool {
+    let name = name(file).to_lowercase();
+    quick(file).is_some() && name.contains("fl2va") && !name.contains("ref2va") && !name.contains("ref2v") && !name.contains("hybrid")
+}
+
+/// Whether this H3 LoRA says, in its own notes or its name, that it was made for the Ref2VA
+/// model (such as "Better NSFW Motion", whose notes name minimax_h3_ref2va and ref2va_omni).
+/// Read from the file's header once, then remembered.
+pub fn h3_ref2va_trained(file: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, (u64, bool)>>> = OnceLock::new();
+    let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((was, made)) = seen.lock().ok().and_then(|s| s.get(file).copied()) {
+        if was == len {
+            return made;
+        }
+    }
+    let made = (|| {
+        let name = name(file).to_lowercase();
+        if name.contains("ref2va") || name.contains("ref2v") {
+            return true;
+        }
+        let Ok(header) = krea2::weights::header(file) else { return false };
+        let Some(notes) = header.get("__metadata__") else { return false };
+        let text = |key: &str| notes.get(key).and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let says = ["ss_sd_model_name", "base_model", "ss_base_model_version", "ss_output_name", "name"].iter().any(|k| text(k).contains("ref2v"));
+        says || text("ss_h3_training_mode").contains("ref2va")
+    })();
+    if let Ok(mut s) = seen.lock() {
+        s.insert(file.to_path_buf(), (len, made));
+    }
+    made
 }
 
 /// Each kind, what to call it, and which file is meant.
@@ -482,6 +524,51 @@ mod tests {
         assert_eq!(klein(&["flux-2-klein-base-4b.safetensors", "ink.safetensors"]), (50, 4.0));
         assert_eq!(klein(&["flux-2-klein-base-4b.safetensors", "klein-6step.safetensors"]), (6, 1.0));
         assert_eq!(Family::Krea2.usual(["krea2_turbo.safetensors"].map(Path::new).into_iter()), (8, 1.0));
+    }
+
+    #[test]
+    fn h3_turbo_lora_needs_few_steps_and_only_suits_fl2va() {
+        let h3 = |names: &[&str]| Family::MiniMaxH3.usual(names.iter().map(Path::new));
+        let model = "minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+        // LoRAs that are not few-step keep H3 at its full 20 steps.
+        assert_eq!(h3(&[model, "h3_Better_NSFW_Motion_V1.safetensors", "MM-H3 - Titty Drop v2.safetensors"]), (20, 1.0));
+        assert_eq!(h3(&[model, "h3-realism-people-t2v-i2v-r2v.safetensors"]), (20, 1.0));
+        // larryvrh's turbo LoRA is few-step: 8, not 20, and it is made for FL2VA only.
+        let turbo = "minimax_h3_fl2va_turbo_larryvrh_v4_rank4_pruned_model.safetensors";
+        assert_eq!(h3(&[model, turbo]), (8, 1.0));
+        assert!(h3_fl2va_turbo(Path::new(turbo)));
+        // A turbo made for Ref2VA is not FL2VA-only, and still needs few steps.
+        let ref_turbo = "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors";
+        assert!(!h3_fl2va_turbo(Path::new(ref_turbo)));
+        assert_eq!(h3(&["minimax_h3_ref2va_pruned_int8_convrot.safetensors", ref_turbo]), (8, 1.0));
+        assert!(!h3_fl2va_turbo(Path::new("h3_Better_NSFW_Motion_V1.safetensors")));
+    }
+
+    #[test]
+    fn h3_loras_say_when_they_were_trained_on_ref2va() {
+        let dir = std::env::temp_dir().join(format!("artmancer-h3-lora-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, notes: &str| {
+            let path = dir.join(name);
+            let header = format!(r#"{{"__metadata__":{notes},"w":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#);
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header.as_bytes());
+            bytes.extend([0u8; 4]);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        // As the Better NSFW Motion LoRA's notes read.
+        let motion = write("h3_Better_NSFW_Motion_V1.safetensors", r#"{"ss_sd_model_name":"minimax_h3_ref2va_bf16.safetensors","ss_h3_training_mode":"ref2va_omni"}"#);
+        assert!(h3_ref2va_trained(&motion));
+        // As the realism and turbo LoRAs' notes read: FL2VA or plain MiniMax-H3.
+        let realism = write("h3-realism-people-t2v-i2v-r2v.safetensors", r#"{"base_model":"minimax-h3-fl2va"}"#);
+        assert!(!h3_ref2va_trained(&realism));
+        let turbo = write("minimax_h3_fl2va_turbo_larryvrh_v4_rank4_pruned_model.safetensors", r#"{"base_model":"MiniMax-H3"}"#);
+        assert!(!h3_ref2va_trained(&turbo));
+        // A LoRA named for Ref2VA says so even without notes.
+        let named = write("minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", "{}");
+        assert!(h3_ref2va_trained(&named));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

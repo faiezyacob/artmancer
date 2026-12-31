@@ -1057,7 +1057,9 @@ impl App {
     fn follow_files(&mut self) {
         let family = self.family();
         let model = self.chosen(family.parts()[0]).cloned();
-        let loras: Vec<PathBuf> = self.loras().iter().map(|l| l.0.clone()).collect();
+        // On Ref2VA a FL2VA turbo LoRA is left out, so it does not make the steps few.
+        let ref2va = self.h3_uses_ref2va();
+        let loras: Vec<PathBuf> = self.loras().iter().filter(|(p, _)| !(ref2va && models::h3_fl2va_turbo(p))).map(|l| l.0.clone()).collect();
         let usual = family.usual(model.iter().chain(&loras).map(PathBuf::as_path));
         if usual != self.usual {
             self.usual = usual;
@@ -1225,6 +1227,14 @@ impl App {
         self.family() == Family::MiniMaxH3
     }
 
+    /// Whether the next MiniMax H3 video runs on the Ref2VA model: when identity pictures are
+    /// given, or a loaded LoRA was trained on Ref2VA, and that model is there.
+    fn h3_uses_ref2va(&self) -> bool {
+        self.family() == Family::MiniMaxH3
+            && self.chosen(Part::H3Ref).is_some()
+            && (!self.h3_refs.is_empty() || self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::h3_ref2va_trained(p)))
+    }
+
     /// The frames the next video has, from the saved choice.
     fn h3_frames(&self) -> usize {
         self.settings.h3_frames.filter(|f| video::LENGTHS.iter().any(|(_, n)| n == f)).unwrap_or(video::USUAL_FRAMES)
@@ -1260,21 +1270,26 @@ impl App {
             return;
         };
         let references: Vec<PathBuf> = self.h3_refs.iter().map(|k| k.file.clone()).collect();
-        let model = if references.is_empty() {
-            model
+        // Identity pictures, and LoRAs trained on Ref2VA, want the Ref2VA model; a FL2VA-only
+        // turbo LoRA does not suit it and is left out below.
+        let ref_lora = self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::h3_ref2va_trained(p));
+        let ref_model = self.chosen(Part::H3Ref).cloned();
+        let (model, ref2va) = if references.is_empty() && !ref_lora {
+            (model, false)
+        } else if let Some(ref_model) = ref_model {
+            (ref_model, true)
+        } else if !references.is_empty() {
+            self.waiting = self.looking.is_some();
+            if self.waiting {
+                self.notice = Some("Still looking for the MiniMax H3 reference model. Your video starts as soon as it is found.".into());
+            } else {
+                self.open_downloads();
+                self.notice = Some("Identity pictures use the MiniMax H3 reference model (Ref2VA), which is not downloaded. Settings can download it, or take the identity pictures away to make the video as it is.".into());
+            }
+            return;
         } else {
-            // Identity pictures are read by the Ref2VA model; the plain model has no reference input.
-            let Some(ref_model) = self.chosen(Part::H3Ref).cloned() else {
-                self.waiting = self.looking.is_some();
-                if self.waiting {
-                    self.notice = Some("Still looking for the MiniMax H3 reference model. Your video starts as soon as it is found.".into());
-                } else {
-                    self.open_downloads();
-                    self.notice = Some("Identity pictures use the MiniMax H3 reference model (Ref2VA), which is not downloaded. Settings can download it, or take the identity pictures away to make the video as it is.".into());
-                }
-                return;
-            };
-            ref_model
+            // The LoRA was trained on Ref2VA, which is not downloaded: the plain model is used.
+            (model, false)
         };
         if self.enhances() && self.enhanced.as_ref() != Some(&self.prompt) && self.has_idea() {
             if self.writer().is_some() {
@@ -1326,7 +1341,18 @@ impl App {
             None
         };
         let prompt = self.with_triggers(&self.prompt);
-        let loras = self.loras().clone();
+        let mut loras = self.loras().clone();
+        if ref2va {
+            // This video runs on Ref2VA; a FL2VA turbo LoRA does not suit it.
+            let skipped: Vec<String> = loras.iter().filter(|(p, _)| models::h3_fl2va_turbo(p)).map(|(p, _)| models::name(p)).collect();
+            if !skipped.is_empty() {
+                loras.retain(|(p, _)| !models::h3_fl2va_turbo(p));
+                self.notice = Some(format!(
+                    "Left out {} for this video: it is a FL2VA turbo LoRA, and identity pictures use the Ref2VA model. Take it off, or use a Ref2VA turbo LoRA.",
+                    skipped.join(", ")
+                ));
+            }
+        }
         self.stage = Stage::Loading("the text encoder", 0.0);
         self.making = Some((size, steps));
         self.pace = None;

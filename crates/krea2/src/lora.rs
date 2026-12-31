@@ -649,7 +649,9 @@ mod tests {
             assert_eq!(crate::recognise::recognise(&file)?, Some(crate::recognise::Part::H3Lora), "{}", file.display());
             let layers = open(&file)?;
             println!("{}: {} layers", file.display(), layers.len());
-            assert!(layers.len() >= 208, "{}", layers.len());
+            // Some LoRAs touch only the attention layers (104), most also the MLP (208), a few
+            // leave out the token refiner (200).
+            assert!(layers.len() >= 100, "{}: {}", file.display(), layers.len());
             let mut named = std::collections::BTreeSet::new();
             for l in &layers {
                 let Change::Product { down, up } = &l.change else { panic!("not a product") };
@@ -657,7 +659,7 @@ mod tests {
                 assert_eq!((up.dim(0)?, down.dim(1)?), want, "{}", l.name);
                 named.insert(l.name);
             }
-            assert!(named.contains("blocks.0.attn.qkv_proj") && named.contains("token_refiner.blocks.1.mlp.fc2"));
+            assert!(named.contains("blocks.0.attn.qkv_proj"), "{}", file.display());
         }
         Ok(())
     }
