@@ -181,7 +181,7 @@ impl AttentionMode {
     }
 }
 
-/// Which picture LoRA the VIDEO pane draws its first frame with.
+/// Which picture LoRAs the VIDEO pane draws its first frame with.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum FirstLora {
     /// The picture LoRAs switched on in the sidebar, as they are.
@@ -191,6 +191,34 @@ pub enum FirstLora {
     None,
     /// One picture LoRA, with its trigger words.
     One(PathBuf),
+    /// Several picture LoRAs, each at full strength, with their trigger words.
+    Many(Vec<PathBuf>),
+}
+
+impl FirstLora {
+    /// The picture LoRAs picked by hand; empty for Sidebar and None.
+    pub fn picked(&self) -> Vec<PathBuf> {
+        match self {
+            FirstLora::Sidebar | FirstLora::None => Vec::new(),
+            FirstLora::One(p) => vec![p.clone()],
+            FirstLora::Many(v) => v.clone(),
+        }
+    }
+
+    /// The choice for a set of picked LoRAs: none, one, or several.
+    pub fn from_picked(mut picked: Vec<PathBuf>) -> Self {
+        let mut unique: Vec<PathBuf> = Vec::with_capacity(picked.len());
+        for p in picked.drain(..) {
+            if !unique.contains(&p) {
+                unique.push(p);
+            }
+        }
+        match unique.len() {
+            0 => FirstLora::None,
+            1 => FirstLora::One(unique.remove(0)),
+            _ => FirstLora::Many(unique),
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -343,6 +371,9 @@ pub struct Settings {
     pub h3_video_lora: Option<PathBuf>,
     /// The picture LoRA the VIDEO pane draws its first frame with.
     pub video_first_lora: FirstLora,
+    /// Turns on a few-step (turbo) video LoRA for the VIDEO pane when none is on: 8 steps
+    /// instead of 20. On until switched off.
+    pub video_turbo: Option<bool>,
     /// Videos are made larger after MiniMax H3 is done, with RTX Video Super Resolution.
     pub h3_upscale: bool,
     /// How many times as large, from 2 to 4, or 0 before the first choice.
@@ -394,6 +425,11 @@ impl Settings {
     /// Whether finished pictures and videos send a desktop notification while the window is out of sight.
     pub fn notifies(&self) -> bool {
         !self.no_notify
+    }
+
+    /// Whether the VIDEO pane turns on a few-step (turbo) video LoRA when none is on.
+    pub fn auto_turbo(&self) -> bool {
+        self.video_turbo.unwrap_or(true)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -480,6 +516,18 @@ mod tests {
         assert!(prepare(&home));
         assert_eq!(read("user/settings/settings.json"), "settings.json");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn first_frame_loras_can_be_none_one_or_many() {
+        let a = PathBuf::from("a.safetensors");
+        let b = PathBuf::from("b.safetensors");
+        assert_eq!(FirstLora::from_picked(vec![]), FirstLora::None);
+        assert_eq!(FirstLora::from_picked(vec![a.clone()]), FirstLora::One(a.clone()));
+        assert_eq!(FirstLora::from_picked(vec![a.clone(), b.clone(), a.clone()]), FirstLora::Many(vec![a.clone(), b.clone()]));
+        assert_eq!(FirstLora::Many(vec![a.clone(), b.clone()]).picked(), vec![a, b]);
+        assert!(FirstLora::Sidebar.picked().is_empty());
+        assert!(FirstLora::None.picked().is_empty());
     }
 
     #[test]

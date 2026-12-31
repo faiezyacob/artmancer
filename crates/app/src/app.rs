@@ -1532,6 +1532,9 @@ impl App {
     /// Turns on the turbo LoRA that suits the video when none is on, so it takes 8 steps
     /// instead of 20. PinkCherry's and larryvrh's are for FL2VA; Ref2VA has its own.
     fn ensure_video_turbo(&mut self) {
+        if !self.settings.auto_turbo() {
+            return;
+        }
         let ref2va = self.h3_uses_ref2va();
         let active = self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::quick(p).is_some() && !(ref2va && models::h3_fl2va_turbo(p)));
         if active {
@@ -1665,8 +1668,18 @@ impl App {
         match &self.settings.video_first_lora {
             FirstLora::Sidebar => {}
             FirstLora::None => self.settings.loras.clear(),
-            FirstLora::One(p) if self.found.all(Part::Lora).contains(p) || previous_loras.iter().any(|(q, _)| q == p) => self.settings.loras = vec![(p.clone(), 1.0)],
-            FirstLora::One(_) => {}
+            other => {
+                let found = self.found.all(Part::Lora);
+                let picked: Vec<(PathBuf, f64)> = other
+                    .picked()
+                    .into_iter()
+                    .filter(|p| found.contains(p) || previous_loras.iter().any(|(q, _)| q == p))
+                    .map(|p| (p, 1.0))
+                    .collect();
+                if !picked.is_empty() {
+                    self.settings.loras = picked;
+                }
+            }
         }
         self.settings.enhance = false;
         self.settings.size = Some((picture.w, picture.h));
@@ -1870,8 +1883,9 @@ impl App {
                 }
                 FirstLora::None => "Krea 2, no LoRA".to_string(),
                 FirstLora::One(p) => format!("Krea 2 with {}", models::name(p)),
+                FirstLora::Many(v) => format!("Krea 2 with {}", v.iter().map(|p| models::name(p)).collect::<Vec<_>>().join(", ")),
             };
-            let button = dropdown(ui, &text, theme::TEXT).on_hover_text("The picture LoRA the first frame is drawn with (models/krea_lora). Its trigger words go into the picture prompt. The video's own LoRA is set above.");
+            let button = dropdown(ui, &text, theme::TEXT).on_hover_text("The picture LoRAs the first frame is drawn with (models/krea_lora). Their trigger words go into the picture prompt. Pick as many as you like; the menu stays open. The video's own LoRA is set above.");
             egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
                 ui.set_width(420.0);
                 egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
@@ -1884,12 +1898,22 @@ impl App {
                         pick_first = Some(FirstLora::None);
                         ui.close();
                     }
+                    ui.separator();
+                    ui.label(theme::muted("Pick one or more for the first frame:"));
+                    let picked = first_now.picked();
                     for l in &picture_loras {
+                        let on = picked.contains(l);
                         let trigger = self.settings.lora_triggers.get(l).cloned().or_else(|| refmods::trigger_in(l)).unwrap_or_default();
                         let about = if trigger.trim().is_empty() { String::new() } else { format!("trigger: {trigger}") };
-                        if choice_row(ui, &models::name(l), &about, matches!(&first_now, FirstLora::One(p) if p == l)).clicked() {
-                            pick_first = Some(FirstLora::One(l.clone()));
-                            ui.close();
+                        // The menu stays open, so several can be picked one after the other.
+                        if choice_row(ui, &models::name(l), &about, on).clicked() {
+                            let mut next = picked.clone();
+                            if on {
+                                next.retain(|p| p != l);
+                            } else {
+                                next.push(l.clone());
+                            }
+                            pick_first = Some(FirstLora::from_picked(next));
                         }
                     }
                 });
@@ -1898,16 +1922,22 @@ impl App {
         ui.label(theme::muted(match &first_now {
             FirstLora::Sidebar => "The first frame uses the picture LoRAs switched on in the sidebar.",
             FirstLora::None => "The first frame is drawn with Krea 2 alone, without a picture LoRA.",
-            FirstLora::One(_) => "The first frame uses the picked picture LoRA; the sidebar's are left alone for pictures.",
+            FirstLora::One(_) | FirstLora::Many(_) => "The first frame uses the picked picture LoRA(s); the sidebar's are left alone for pictures.",
         }));
         ui.add_space(6.0);
+        let mut turbo = self.settings.auto_turbo();
+        let mut turbo_changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::muted("Turbo:"));
-            ui.label(match self.video_turbo() {
-                Some(t) => format!("{} (8 steps)", models::name(&t)),
-                None => format!("none found, {} steps", self.steps),
-            })
-            .on_hover_text("A few-step (turbo) LoRA for your video model is turned on for the video when none is on: 8 steps instead of 20.");
+            if switch(ui, &mut turbo, idle, "Auto turbo", "Auto turbo").changed() {
+                turbo_changed = true;
+            }
+            ui.label(theme::muted(match (turbo, self.video_turbo()) {
+                (true, Some(t)) => format!("{} (8 steps)", models::name(&t)),
+                (true, None) => format!("none found, {} steps", self.steps),
+                (false, _) => format!("off, {} steps", self.steps),
+            }))
+            .on_hover_text("On: a few-step (turbo) LoRA for your video model is turned on for the video when none is on (8 steps instead of 20). Off: no turbo LoRA is added; the steps are your own, or 20 without one.");
         });
         if loras.is_empty() {
             ui.add_space(4.0);
@@ -1936,6 +1966,18 @@ impl App {
         if let Some(f) = pick_first {
             self.settings.video_first_lora = f;
             self.save_settings();
+        }
+        if turbo_changed {
+            self.settings.video_turbo = Some(turbo);
+            if !turbo {
+                // Off: take off the few-step (turbo) LoRAs the panel would have added, so the
+                // video runs the full 20 steps unless one is switched on again in the sidebar.
+                let ref2va = self.h3_uses_ref2va();
+                let suits = |p: &PathBuf| models::quick(p).is_some() && if ref2va { !models::h3_fl2va_turbo(p) } else { !models::h3_ref2va_trained(p) };
+                self.settings.h3_loras.retain(|(p, _)| !suits(p));
+            }
+            self.save_settings();
+            self.follow_files();
         }
         if make_random {
             self.roll_video_idea();
