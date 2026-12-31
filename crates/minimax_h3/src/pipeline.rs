@@ -302,6 +302,7 @@ impl Engine {
     /// (they are not when there are reference pictures). With reference pictures the text encoder
     /// sees those as `<Picture 1..>` and the keyframes only act as latent conditions, as H3's own
     /// Ref2VA tokenizer does; without them it sees the keyframe pictures.
+    #[allow(clippy::too_many_arguments)]
     fn encode_texts(
         &self,
         jobs: &[(String, bool, bool)],
@@ -667,7 +668,7 @@ impl Engine {
             // `wake` brings the blocks that `adapt` added. If the card is full, half the blocks
             // stay on it and the step is tried again, as the picture models do.
             let out = loop {
-                match dit.wake().and_then(|()| dit.forward_until(&input, || stopped())) {
+                match dit.wake().and_then(|()| dit.forward_until(&input, &mut *stopped)) {
                     Ok(Some(out)) => break Some(out),
                     Ok(None) => break None,
                     Err(e) if krea2::pipeline::is_full(&e) && dit.blocks().resident() > 0 => {

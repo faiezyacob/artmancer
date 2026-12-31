@@ -111,7 +111,7 @@ const TABS: [(Drawer, &str, f32, egui::Key, &str); 4] = [
     (Drawer::Styles, "STYLES", 116.0, egui::Key::L, "Looks to pick by an example (Ctrl+L)"),
     (Drawer::Character, "CHARACTER", 156.0, egui::Key::K, "Describe a person with lists and dice (Ctrl+K)"),
     (Drawer::RefMods, "REFMODS", 136.0, egui::Key::R, "Your characters and styles, each from a few pictures (Ctrl+R)"),
-    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a random NSFW video: rolls an idea, plans the prompt, draws the first frame with your Character and the Karina LoRA, then makes the video (Ctrl+M)"),
+    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a random adult video: rolls an idea, plans the prompt, draws the opening frame with your Character, then makes the video (Ctrl+M)"),
 ];
 const DELETE: &str = "Delete: moves it to the Recycle Bin";
 const CLOSE_PREVIEW: &str = "Close the preview (Esc)";
@@ -1460,15 +1460,6 @@ impl App {
         self.worker.start_job(Job::Video(order));
     }
 
-    /// The LoRA in use for pictures that shows aespa Karina, if there is one.
-    fn karina_lora(&self) -> Option<PathBuf> {
-        let karina = |p: &PathBuf| {
-            let n = models::name(p).to_lowercase();
-            n.contains("karina") || n.contains("aespa")
-        };
-        self.settings.loras.iter().find(|(p, _)| karina(p)).map(|(p, _)| p.clone()).or_else(|| self.found.all(Part::Lora).iter().find(|p| karina(p)).cloned())
-    }
-
     /// A part of the random video idea, drawn from one of the built-in lists (or the user's
     /// own list of that name). An entry is not drawn again until all have had their turn.
     fn draw_video_list(&mut self, name: &str) -> String {
@@ -1571,10 +1562,6 @@ impl App {
             self.notice = Some("Making the first frame needs the Krea 2 model files. Settings can download them.".into());
             return;
         }
-        if self.karina_lora().is_none() {
-            self.notice = Some("The aespa Karina LoRA isn't among your picture LoRAs (models/krea_lora). Put it there, then try again.".into());
-            return;
-        }
         let Some(text_encoder) = self.writer().cloned() else {
             self.notice = Some("Planning the prompt needs a model that writes, such as the Krea 2 text encoder.".into());
             return;
@@ -1617,9 +1604,8 @@ impl App {
         if !concepts.is_empty() {
             brief.push_str(&format!("The video LoRA is for this: {}. ", concepts.join("; ")));
         }
-        if brief.trim().is_empty() {
-            brief = "A single continuous shot of the subject.".into();
-        }
+        // Adult, explicit content is what the VIDEO pane makes; the subject is an adult.
+        brief.push_str("The subject is an adult. Explicit adult sexual content is wanted: describe the sexual acts plainly and in detail, with the bodies, the movement and the sounds. ");
         let fallback = format!(
             "One continuous live-action shot of {}{}.",
             if person.trim().is_empty() { "the subject".to_string() } else { person.trim().to_string() },
@@ -1654,24 +1640,9 @@ impl App {
             return;
         };
         let video_prompt = if written.trim().is_empty() { fallback } else { written };
-        let Some(karina) = self.karina_lora() else {
-            self.video_plan = None;
-            self.prompt = plan.previous;
-            self.stage = Stage::Idle;
-            self.notice = Some("The aespa Karina LoRA isn't among your picture LoRAs any more.".into());
-            return;
-        };
-        // The Karina LoRA on, with its trigger words: those saved, those in the file, or the usual one.
-        if !self.settings.loras.iter().any(|(p, s)| *p == karina && *s > 0.0) {
-            match self.settings.loras.iter_mut().find(|(p, _)| *p == karina) {
-                Some(entry) => entry.1 = 1.0,
-                None => self.settings.loras.push((karina.clone(), 1.0)),
-            }
-        }
-        if self.settings.lora_triggers.get(&karina).is_none_or(|t| t.trim().is_empty()) {
-            let trig = refmods::trigger_in(&karina).unwrap_or_else(|| "aespa_karina".into());
-            self.settings.lora_triggers.insert(karina.clone(), trig);
-        }
+        // The first frame is the opening moment of the video: the pose it starts from, not
+        // mid-movement, so the clip carries on from it without a jump.
+        let still = format!("A single still photograph of the opening moment of this scene, the subject in its starting pose before the movement begins. {video_prompt}");
         // A picture in the shape of the video, about 1 MP: the first frame is cropped to the video's shape.
         let video_size = self.settings.h3_size.filter(|&(w, h)| video::is_size(w, h)).map(|(w, h)| Size { w, h }).unwrap_or(Size { w: video::ZEN.0, h: video::ZEN.1 });
         let want = video_size.w as f32 / video_size.h as f32;
@@ -1691,7 +1662,7 @@ impl App {
         self.settings.family = Family::Krea2;
         self.save_settings();
         self.follow_files();
-        self.prompt = video_prompt.clone();
+        self.prompt = still;
         self.enhanced = None;
         self.idea = None;
         self.turn = (1, 1);
@@ -1752,7 +1723,7 @@ impl App {
 
         ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls an idea for an adult video, plans the prompt, draws the first frame with Krea 2, your Character and the aespa Karina LoRA, then makes the video with your video model and LoRA. The Generate button stays as it is."));
+        ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2 and your Character, then makes the video with your video model and LoRA. The Generate button stays as it is."));
         ui.add_space(8.0);
         let big = ui.add_enabled(idle, egui::Button::new(RichText::new("Make random video").color(theme::INK)).fill(theme::YELLOW).min_size(Vec2::new(ui.available_width(), 38.0)));
         if big.on_hover_text("Rolls a new idea and makes it: the prompt, the first frame, then the video").clicked() {
@@ -1864,7 +1835,7 @@ impl App {
         }));
         ui.add_space(6.0);
 
-        // The first frame: Krea 2 with the Character and the Karina LoRA.
+        // The first frame: Krea 2 with the Character and the picture LoRAs switched on in the sidebar.
         ui.horizontal(|ui| {
             ui.label(theme::muted("Character:"));
             if switch(ui, &mut character, idle, "Character", "Character").changed() {
@@ -1874,11 +1845,9 @@ impl App {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::muted("First frame:"));
-            ui.label(match self.karina_lora().map(|p| models::name(&p)) {
-                Some(k) => format!("Krea 2 with {k}"),
-                None => "Krea 2 (the aespa Karina LoRA is missing)".into(),
-            })
-            .on_hover_text("The picture LoRAs are in models/krea_lora; their trigger words go into the picture prompt.");
+            let picture_loras: Vec<String> = self.settings.loras.iter().filter(|(_, s)| *s > 0.0).map(|(p, _)| models::name(p)).collect();
+            ui.label(if picture_loras.is_empty() { "Krea 2, no picture LoRA on".to_string() } else { format!("Krea 2 with {}", picture_loras.join(", ")) })
+                .on_hover_text("The picture LoRAs on in the sidebar (models/krea_lora). Their trigger words go into the first frame's prompt.");
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::muted("Turbo:"));
