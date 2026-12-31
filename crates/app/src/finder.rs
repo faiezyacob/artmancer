@@ -23,7 +23,7 @@ const FACES: &str = "faces/face_landmarker.task";
 
 /// A model that is one file at an address of its own.
 fn single(path: &str, size: u64, sha256: &str, url: &str) -> Model {
-    let file = RemoteFile { path: path.into(), size, sha256: sha256.into(), elsewhere: None, url: Some(url.into()) };
+    let file = RemoteFile { path: path.into(), local: None, size, sha256: sha256.into(), elsewhere: None, url: Some(url.into()) };
     Model { repo: String::new(), commit: String::new(), files: vec![file] }
 }
 

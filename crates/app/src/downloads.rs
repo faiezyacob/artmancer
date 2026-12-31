@@ -62,8 +62,15 @@ fn page_of(part: Part) -> Option<(&'static str, &'static str)> {
 }
 
 fn remote(&(part, path, size, sha256): &(Part, &str, u64, &str)) -> RemoteFile {
+    let local = match part {
+        // The page of the INT8 ConvRot transformer has it at the root, but ComfyUI keeps the
+        // upscaler among its diffusion models, and so do we.
+        Part::Kandinsky => Some(format!("diffusion_models/{path}")),
+        _ => None,
+    };
     RemoteFile {
         path: path.into(),
+        local,
         size,
         sha256: sha256.into(),
         elsewhere: page_of(part).map(|(r, c)| (r.into(), c.into())),
@@ -433,6 +440,19 @@ mod tests {
                 assert!(path.ends_with(ending) && !path.starts_with('/') && !path.contains(".."), "{path}");
             }
         }
+    }
+
+    #[test]
+    fn the_kandinsky_model_goes_among_the_diffusion_models() {
+        let file = SETS
+            .iter()
+            .flat_map(|s| s.files.iter())
+            .find(|f| f.0 == Part::Kandinsky)
+            .expect("the Kandinsky upscaler is offered");
+        let remote = remote(file);
+        // At the root on its page, as ComfyUI's guide says, but inside diffusion_models in the models folder.
+        assert_eq!(remote.path, "Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors");
+        assert_eq!(remote.place(), "diffusion_models/Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors");
     }
 
     /// From the real pages: the smallest file whole, and the start of all others.

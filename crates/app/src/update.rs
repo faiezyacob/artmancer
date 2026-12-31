@@ -244,7 +244,7 @@ fn install(zip: &Path, home: &Path, dir: &Path, progress: &Progress) -> Result<(
 impl Update {
     #[cfg(debug_assertions)]
     pub fn demo(&mut self, mode: &str) {
-        let zip = RemoteFile { path: "artmancer-0.99.0-windows.zip".into(), size: 681_551_797, sha256: "0".repeat(64), elsewhere: None, url: None };
+        let zip = RemoteFile { path: "artmancer-0.99.0-windows.zip".into(), local: None, size: 681_551_797, sha256: "0".repeat(64), elsewhere: None, url: None };
         let r = Release { version: "0.99.0".into(), page: format!("https://github.com/{REPO}/releases"), zip: Some(zip), small: None };
         *self = match mode {
             "updated" => Self::Ready(r),
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn takes_the_small_zip_only_with_the_right_libraries() {
         let (home, _) = old_home("small");
-        let file = |name: &str| RemoteFile { path: name.into(), size: 1, sha256: String::new(), elsewhere: None, url: None };
+        let file = |name: &str| RemoteFile { path: name.into(), local: None, size: 1, sha256: String::new(), elsewhere: None, url: None };
         let r = Release { version: "1.0.0".into(), page: String::new(), zip: Some(file("large")), small: Some(("1a2b".into(), file("small"))) };
         let taken = || smaller(r.clone(), &home).zip.unwrap().path;
         fs::write(home.join("libraries.txt"), "1a2b\r\nmore").unwrap();

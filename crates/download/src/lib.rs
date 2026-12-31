@@ -20,8 +20,10 @@ pub const SPARE: u64 = 1_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFile {
-    /// On the page, and inside the folder it goes to.
+    /// On the page.
     pub path: String,
+    /// Where it goes inside the model folder, when that is not the same as on the page.
+    pub local: Option<String>,
     pub size: u64,
     pub sha256: String,
     /// Repo and commit, when it is on another page than the rest.
@@ -47,12 +49,16 @@ pub struct Status {
 }
 
 impl RemoteFile {
+    /// Where it goes inside the model folder, relative to it.
+    pub fn place(&self) -> &str {
+        self.local.as_deref().unwrap_or(&self.path)
+    }
     fn ready(&self, dir: &Path) -> bool {
-        fs::metadata(dir.join(&self.path)).is_ok_and(|m| m.is_file() && m.len() == self.size)
+        fs::metadata(dir.join(self.place())).is_ok_and(|m| m.is_file() && m.len() == self.size)
     }
     /// The hash in the name keeps parts of different versions apart.
     fn part(&self, dir: &Path) -> PathBuf {
-        dir.join(format!("{}.{}.part", self.path, &self.sha256[..8]))
+        dir.join(format!("{}.{}.part", self.place(), &self.sha256[..8]))
     }
     fn arrived(&self, dir: &Path) -> u64 {
         fs::metadata(self.part(dir)).map_or(0, |m| m.len()).min(self.size)
@@ -327,7 +333,7 @@ fn release(text: &str) -> Option<Release> {
         let plain = name.ends_with(".zip") && !name.contains(['/', '\\', ':']);
         let sound = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) && url.starts_with("https://github.com/");
         let size = a["size"].as_u64()?;
-        (plain && sound).then(|| RemoteFile { path: name.into(), size, sha256: sha256.to_lowercase(), elsewhere: None, url: Some(url.into()) })
+        (plain && sound).then(|| RemoteFile { path: name.into(), local: None, size, sha256: sha256.to_lowercase(), elsewhere: None, url: Some(url.into()) })
     }).collect();
     let zip = files.iter().find(|f| f.path.ends_with("-windows.zip")).cloned();
     // for-the-update-button-only-0.29.0-update-1a2b3c4d.zip
@@ -436,10 +442,10 @@ impl Job {
     }
 
     fn put_in_place(&self, f: &RemoteFile, part: &Path) -> std::io::Result<()> {
-        let dst = self.dir.join(&f.path);
+        let dst = self.dir.join(f.place());
         if fs::symlink_metadata(&dst).is_ok() {
             let old = (0..)
-                .map(|n| self.dir.join(if n == 0 { format!("{}.old", f.path) } else { format!("{}.old{n}", f.path) }))
+                .map(|n| self.dir.join(if n == 0 { format!("{}.old", f.place()) } else { format!("{}.old{n}", f.place()) }))
                 .find(|p| fs::symlink_metadata(p).is_err())
                 .expect("some name is free");
             fs::rename(&dst, old)?;

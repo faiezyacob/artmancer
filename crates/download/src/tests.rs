@@ -78,7 +78,7 @@ fn one_file(content: &[u8]) -> Model {
     Model {
         repo: "a/b".into(),
         commit: "c".into(),
-        files: vec![RemoteFile { path: "sub/big.bin".into(), size: content.len() as u64, sha256: sha(content), elsewhere: None, url: None }],
+        files: vec![RemoteFile { path: "sub/big.bin".into(), local: None, size: content.len() as u64, sha256: sha(content), elsewhere: None, url: None }],
     }
 }
 
@@ -128,6 +128,20 @@ fn downloads_and_follows_a_redirect() {
     assert_eq!(phase, Phase::Done);
     assert_eq!(fs::read(d.0.join("sub/big.bin")).unwrap(), bytes(N));
     assert!(m.status(&d.0) == Status::default() && !parts(&m, &d));
+}
+
+#[test]
+fn a_file_can_go_somewhere_other_than_its_place_on_the_page() {
+    let c = bytes(N);
+    let mut m = one_file(&c);
+    m.files[0].local = Some("diffusion_models/big.bin".into());
+    let s = serve(c, vec![Do::Serve]);
+    let d = Dir::new("local");
+    let phase = finish(&Download::start_with(client(&s), &m, d.0.clone()));
+    assert_eq!(phase, Phase::Done);
+    assert_eq!(fs::read(d.0.join("diffusion_models/big.bin")).unwrap(), bytes(N));
+    assert!(!d.0.join("sub/big.bin").exists());
+    assert_eq!(m.status(&d.0), Status::default());
 }
 
 #[test]
