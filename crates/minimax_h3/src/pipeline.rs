@@ -441,6 +441,10 @@ impl Engine {
                 frame_count: Some(frames),
                 seed,
                 visual_cond_noise_aug: CONDITION_KEEP,
+                // The LongTake anchor's head is held clean; the DiT shows those rows at the
+                // conditioning timestep, as H3's masked hold does.
+                held_video: anchor_video.as_ref().and_then(|t| t.dim(2).ok()).unwrap_or(0),
+                held_audio: anchor_audio.as_ref().and_then(|t| t.dim(3).ok()).unwrap_or(0),
             };
             // `wake` brings the blocks that `adapt` added. If the card is full, half the blocks
             // stay on it and the step is tried again, as the picture models do.

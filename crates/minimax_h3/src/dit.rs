@@ -42,6 +42,8 @@ const FRAME_RESCALE: f64 = 5.0 / 3.0;
 const FRAME_PER_TOKEN: [f64; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
 /// Conditioning rows are shown to the model as nearly clean, at a timestep just below 1.
 const VISUAL_COND_TIMESTEP: f32 = 0.999;
+/// Held-clean audio rows (LongTake anchor) are shown as fully clean, as H3's masked hold does.
+const AUDIO_COND_TIMESTEP: f32 = 1.0;
 
 /// An encoded keyframe picture: one latent frame of `[24, 1, H/16, W/16]`, normalised with the
 /// video VAE's `latents_mean` and `latents_std`.
@@ -616,9 +618,11 @@ impl Layout {
         latent_w: usize,
         keyframes: &[Keyframe],
         frame_count: Option<usize>,
-        rows: (usize, usize, usize),
+        rows: (usize, usize, usize, usize),
+        held: (usize, usize),
     ) -> Result<Self> {
-        let (video_row, cond_row, audio_row) = rows;
+        let (video_row, cond_row, audio_row, audio_cond_row) = rows;
+        let (held_video, held_audio) = held;
         let (frame, ww) = frame_grid(latent_h, latent_w);
         let mut positions: Vec<[f64; 3]> = (0..text_len).map(|i| [i as f64, 0.0, 0.0]).collect();
         let mut segments = Vec::new();
@@ -666,7 +670,15 @@ impl Layout {
                 positions.push([cursor + i as f64, 0.0, w]);
             }
         }
-        segments.push((audio_start, audio_end, audio_row + TAG_AUDIO));
+        if held_audio > 0 && held_audio < audio_t {
+            // Channel-major: both channels hold the same leading steps, then generate the rest.
+            segments.push((audio_start, audio_start + held_audio, audio_cond_row + TAG_AUDIO));
+            segments.push((audio_start + held_audio, audio_start + audio_t, audio_row + TAG_AUDIO));
+            segments.push((audio_start + audio_t, audio_start + audio_t + held_audio, audio_cond_row + TAG_AUDIO));
+            segments.push((audio_start + audio_t + held_audio, audio_end, audio_row + TAG_AUDIO));
+        } else {
+            segments.push((audio_start, audio_end, audio_row + TAG_AUDIO));
+        }
 
         let video_end = audio_end + latent_t * frame.len();
         for t in video_times(latent_t, cursor) {
@@ -674,7 +686,15 @@ impl Layout {
                 positions.push([t, p[0], p[1]]);
             }
         }
-        segments.push((audio_end, video_end, video_row));
+        let head = held_video * frame.len();
+        if held_video > 0 && held_video < latent_t {
+            // The held head is shown to the model at the conditioning timestep, as a keyframe
+            // is, while the frames after it are denoised at the step's own timestep.
+            segments.push((audio_end, audio_end + head, cond_row));
+            segments.push((audio_end + head, video_end, video_row));
+        } else {
+            segments.push((audio_end, video_end, video_row));
+        }
 
         Ok(Self {
             positions,
@@ -707,6 +727,14 @@ pub struct ForwardInput<'a> {
     /// How much of a keyframe latent is kept and how much is replaced by noise (0.999 keeps
     /// almost all of it).
     pub visual_cond_noise_aug: f32,
+    /// LongTake: this many latent frames at the head of the video latent are the previous
+    /// clip's tail, held clean. H3 shows mask-0 rows at the conditioning timestep (not the
+    /// noisy one), and so does this: without it the clean head is labelled as noise and the
+    /// clip does not carry on from it.
+    pub held_video: usize,
+    /// LongTake: this many audio latent steps at the head of each audio channel are held clean,
+    /// shown at the audio conditioning timestep.
+    pub held_audio: usize,
 }
 
 pub struct ForwardOutput {
@@ -779,14 +807,24 @@ impl Dit {
         let t_v = 1.0 - input.sigma_video;
         let t_a = 1.0 - input.sigma_audio;
         let cond_t = t_v.max(VISUAL_COND_TIMESTEP);
+        // The LongTake anchor holds the head of both latents; at least one step must stay free
+        // for the clip itself.
+        let held_v = input.held_video.min(latent_t.saturating_sub(1));
+        let held_a = input.held_audio.min(audio_t.saturating_sub(1));
+        let audio_cond_t = t_a.max(AUDIO_COND_TIMESTEP);
+        let pinned = !input.keyframes.is_empty() || held_v > 0;
         let mut times = vec![t_v, t_a];
-        if !input.keyframes.is_empty() && !times.iter().any(|&t| t == cond_t) {
+        if pinned && !times.iter().any(|&t| t == cond_t) {
             times.push(cond_t);
         }
+        if held_a > 0 && !times.iter().any(|&t| t == audio_cond_t) {
+            times.push(audio_cond_t);
+        }
         let index_of = |t: f32| times.iter().position(|&x| x == t).expect("present");
-        let cond_index = if input.keyframes.is_empty() { index_of(t_v) } else { index_of(cond_t) };
-        let rows = (index_of(t_v) * MODALITIES, cond_index * MODALITIES, index_of(t_a) * MODALITIES);
-        let layout = Layout::new(input.text_tags, text_len, audio_t, latent_t, latent_h, latent_w, input.keyframes, input.frame_count, rows)?;
+        let cond_index = if pinned { index_of(cond_t) } else { index_of(t_v) };
+        let audio_cond_row = if held_a > 0 { index_of(audio_cond_t) * MODALITIES } else { 0 };
+        let rows = (index_of(t_v) * MODALITIES, cond_index * MODALITIES, index_of(t_a) * MODALITIES, audio_cond_row);
+        let layout = Layout::new(input.text_tags, text_len, audio_t, latent_t, latent_h, latent_w, input.keyframes, input.frame_count, rows, (held_v, held_a))?;
         let time = self.ends.curve.at(&times, &self.device)?;
 
         let text = self.refine_text(input.text)?;
@@ -836,5 +874,30 @@ impl Dit {
         let audio = audio_out.reshape((2, audio_t, AUDIO_LATENTS))?.permute((2, 0, 1))?.unsqueeze(0)?;
 
         Ok(ForwardOutput { video, audio })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_longtake_rows_use_the_conditioning_timestep() -> Result<()> {
+        // Time rows: 0 video, 3 keyframe/held video, 6 audio, 9 held audio.
+        let rows = (0, 3, 6, 9);
+        let held = Layout::new(None, 2, 10, 4, 2, 2, &[], None, rows, (2, 4))?;
+        // Text; the two channels of audio each hold 4 steps then generate 6; the held video
+        // head of 2 latent frames is followed by the 2 generated ones.
+        assert_eq!(
+            held.segments,
+            vec![(0, 2, 1), (2, 6, 11), (6, 12, 8), (12, 16, 11), (16, 22, 8), (22, 24, 3), (24, 26, 0)]
+        );
+        assert_eq!(held.audio_span, (2, 22));
+        assert_eq!(held.video_span, (22, 26));
+        assert_eq!(held.positions.len(), 26);
+        // Without a hold everything is denoised at the step's own timestep.
+        let plain = Layout::new(None, 2, 10, 4, 2, 2, &[], None, (0, 0, 6, 0), (0, 0))?;
+        assert_eq!(plain.segments, vec![(0, 2, 1), (2, 22, 8), (22, 26, 0)]);
+        Ok(())
     }
 }
