@@ -145,6 +145,9 @@ pub struct VideoOrder {
     /// Pictures the clip starts from and ends on, for image-to-video.
     pub first: Option<PathBuf>,
     pub last: Option<PathBuf>,
+    /// Identity pictures for Ref2VA, in `<Picture 1..>` order: the person, a face close-up,
+    /// a character sheet. Given to every clip; needs the Ref2VA model.
+    pub references: Vec<PathBuf>,
     /// Makes the clip larger once it is made, on RTX cards.
     pub upscale: Option<VideoUpscale>,
 }
@@ -1653,6 +1656,19 @@ fn video_keyframe(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, B
     Ok(fitted.into_raw())
 }
 
+/// A picture for Ref2VA's identity references, at its reference canvas: scaled down (never up)
+/// keeping its shape to the clip's pixel area, both sides multiples of 32 as H3 needs them.
+fn video_reference(path: &Path, width: usize, height: usize) -> Result<(usize, usize, Vec<u8>), BackendError> {
+    let rgb = crate::gallery::open(path).map_err(BackendError::msg)?.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let area = |a: f64, b: f64| (a * b).sqrt();
+    let scale = (area(width as f64, height as f64) / area(w as f64, h as f64)).min(1.0);
+    let side = |v: f64| ((v / 32.0).round().max(1.0) as u32) * 32;
+    let (tw, th) = (side(w as f64 * scale), side(h as f64 * scale));
+    let resized = image::imageops::resize(&rgb, tw, th, image::imageops::FilterType::Lanczos3);
+    Ok((tw as usize, th as usize, resized.into_raw()))
+}
+
 /// Upscales every frame of a clip with NVIDIA RTX Video Super Resolution. `Ok(None)` when
 /// the user stopped it; the frames are then as they were.
 fn upscale_frames(
@@ -1682,13 +1698,18 @@ fn upscale_frames(
 }
 
 fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, tell: &dyn Fn(News)) -> Result<News, BackendError> {
-    let VideoOrder { backend: backend_choice, attention_mode, files, prompt, width, height, frames, long_seconds, steps, seed, audio_vae, loras, first, last, upscale } = order;
+    let VideoOrder { backend: backend_choice, attention_mode, files, prompt, width, height, frames, long_seconds, steps, seed, audio_vae, loras, first, last, references, upscale } = order;
     let start = Instant::now();
     let time = |what: &str| log(&format!("{:7.1}s {what}", start.elapsed().as_secs_f32()));
     let extras = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         if first.is_some() { ", from a first frame" } else { "" },
         if last.is_some() { ", to a last frame" } else { "" },
+        match references.len() {
+            0 => String::new(),
+            1 => ", with 1 identity picture".into(),
+            n => format!(", with {n} identity pictures"),
+        },
         if audio_vae.is_some() { ", with sound" } else { ", silent" },
     );
     match long_seconds {
@@ -1719,6 +1740,15 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
     let _ = attention_mode;
     let first_rgb = first.as_deref().map(|p| video_keyframe(p, width, height)).transpose()?;
     let last_rgb = last.as_deref().map(|p| video_keyframe(p, width, height)).transpose()?;
+    let ref_pictures: Vec<(usize, usize, Vec<u8>)> = references.iter().map(|p| video_reference(p, width, height)).collect::<Result<_, _>>()?;
+    let ref_inputs: Vec<minimax_h3::pipeline::RefPicture> = ref_pictures
+        .iter()
+        .enumerate()
+        .map(|(n, (w, h, rgb))| {
+            log(&format!("identity picture {}: {} x {}, from {}", n + 1, w, h, references[n].display()));
+            minimax_h3::pipeline::RefPicture { width: *w, height: *h, rgb }
+        })
+        .collect();
     let needs_reload = !matches!(model, Some(Model::H3(h)) if h.files == files && h.audio_vae == audio_vae);
     if needs_reload {
         *model = None; // give its memory back before the next one comes in
@@ -1747,6 +1777,7 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
             seed,
             first: first_rgb.as_deref(),
             last: last_rgb.as_deref(),
+            references: &ref_inputs,
         };
         h3.engine.generate_long(&request, on_phase, || stop.load(Ordering::Relaxed))
     } else {
@@ -1759,6 +1790,7 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
             seed,
             first: first_rgb.as_deref(),
             last: last_rgb.as_deref(),
+            references: &ref_inputs,
         };
         h3.engine.generate(&request, on_phase, || stop.load(Ordering::Relaxed))
     }

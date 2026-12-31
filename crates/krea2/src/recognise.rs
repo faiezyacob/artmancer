@@ -65,6 +65,8 @@ pub enum Part {
     QwenEdit2511Lora,
     /// MiniMax-H3, which makes videos from words.
     H3,
+    /// MiniMax-H3 Ref2VA: makes videos that keep the person of reference pictures.
+    H3Ref,
     /// Qwen3-VL 32B, which reads prompts for MiniMax-H3.
     H3Text,
     /// The MiniMax-H3 video VAE.
@@ -87,7 +89,9 @@ pub fn recognise(path: &Path) -> Result<Option<Part>> {
         return Ok((after(&model, "first.weight") == Some(vec![6144, 64])).then_some(Part::ImageModel));
     }
     if after(&model, "video_patch_proj.weight") == Some(vec![5376, 96]) && after(&model, "audio_patch_proj.weight") == Some(vec![5376, 32]) {
-        return Ok(Some(Part::H3));
+        // The Ref2VA and FL2VA checkpoints have the same tensors; only the name tells them apart.
+        let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+        return Ok(Some(if name.contains("ref2va") { Part::H3Ref } else { Part::H3 }));
     }
     if shape("decoder.x_embedder.weight") == Some(vec![2048, 24]) && shape("post_quant_conv.weight") == Some(vec![24, 24, 1, 1, 1]) {
         return Ok(Some(Part::H3Vae));

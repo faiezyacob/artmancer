@@ -53,6 +53,13 @@ pub struct Keyframe<'a> {
     pub latent: &'a Tensor,
 }
 
+/// A reference picture for Ref2VA (the identity references): one latent frame `[24, 1, h, w]`
+/// from the video VAE encoder, at the reference's own resolution. It rides before the target
+/// streams as `ref_img` rows, shown to the model at the conditioning timestep.
+pub struct Reference<'a> {
+    pub latent: &'a Tensor,
+}
+
 fn rms(x: &Tensor, scale: &Tensor) -> Result<Tensor> {
     let t = x.to_dtype(DType::F32)?;
     let r = (t.sqr()?.mean_keepdim(D::Minus1)? + EPS)?.sqrt()?;
@@ -562,8 +569,9 @@ impl Dit {
     }
 }
 
-/// The packed sequence's fixed structure: text rows, keyframe rows, audio rows
-/// (channel-major), then video rows, with their rotary positions and modulation segments.
+/// The packed sequence's fixed structure: text rows, keyframe rows, reference-picture rows,
+/// audio rows (channel-major), then video rows, with their rotary positions and modulation
+/// segments.
 struct Layout {
     positions: Vec<[f64; 3]>,
     segments: Vec<(usize, usize, usize)>,
@@ -571,10 +579,16 @@ struct Layout {
     video_span: (usize, usize),
 }
 
-/// Shifts the grid coordinates of keyframe rows: everything before them in the sequence,
-/// and the frame's place in the clip.
-fn keyframe_origin(text_len: usize, frame_index: usize) -> f64 {
-    text_len as f64 + FRAME_RESCALE * frame_index as f64
+/// Where the target streams' timeline starts: after the text, plus one time slot for each
+/// reference picture.
+fn target_origin(text_len: usize, references: &[Reference]) -> f64 {
+    text_len as f64 + references.len() as f64
+}
+
+/// The time coordinate of a keyframe row: the target timeline's origin plus the frame's place
+/// in the clip.
+fn keyframe_origin(origin: f64, frame_index: usize) -> f64 {
+    origin + FRAME_RESCALE * frame_index as f64
 }
 
 /// Two-axis sample grid of one latent frame, in the coordinates the rotary embedding uses.
@@ -608,7 +622,8 @@ fn video_times(n: usize, origin: f64) -> Vec<f64> {
 
 impl Layout {
     /// `rows` holds the modulation row bases (`time_index * MODALITIES`) of the video stream,
-    /// of keyframe rows, and of the audio stream.
+    /// of keyframe and reference rows, and of the audio stream.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         text_tags: Option<&[u8]>,
         text_len: usize,
@@ -617,6 +632,7 @@ impl Layout {
         latent_h: usize,
         latent_w: usize,
         keyframes: &[Keyframe],
+        references: &[Reference],
         frame_count: Option<usize>,
         rows: (usize, usize, usize, usize),
         held: (usize, usize),
@@ -640,7 +656,9 @@ impl Layout {
             None => segments.push((0, text_len, video_row + TAG_WORD)),
         }
 
-        let cursor = text_len as f64;
+        // Reference pictures occupy one time slot each ahead of the target streams, so the
+        // keyframes and the clip itself begin after them.
+        let cursor = target_origin(text_len, references);
         let mut row = text_len;
 
         // Keyframe rows: each picture is decoded into rows on the target latent grid, placed
@@ -651,7 +669,7 @@ impl Layout {
                 candle_core::bail!("a keyframe latent is ({c}, {vt}, {h}, {w}), expected ({LATENTS}, _, {latent_h}, {latent_w})")
             }
             let index = frame_count.map_or(kf.frame_index, |n| kf.frame_index.min(n.saturating_sub(1)));
-            let origin = keyframe_origin(text_len, index);
+            let origin = keyframe_origin(cursor, index);
             let n = vt * frame.len();
             segments.push((row, row + n, cond_row));
             for g in video_times(vt, 0.0) {
@@ -660,6 +678,24 @@ impl Layout {
                 }
             }
             row += n;
+        }
+
+        // Reference-picture rows: one latent frame each on their own spatial grid, one after
+        // another from the end of the text, at the conditioning timestep and video modality.
+        let mut ref_cursor = text_len as f64;
+        for rf in references {
+            let (c, vt, h, w) = rf.latent.dims4()?;
+            if c != LATENTS || vt != 1 {
+                candle_core::bail!("a reference picture latent is ({c}, {vt}, {h}, {w}), expected ({LATENTS}, 1, h, w)")
+            }
+            let (r_frame, _) = frame_grid(h, w);
+            let n = r_frame.len();
+            segments.push((row, row + n, cond_row));
+            for p in &r_frame {
+                positions.push([ref_cursor, p[0], p[1]]);
+            }
+            row += n;
+            ref_cursor += 1.0;
         }
 
         let audio_start = row;
@@ -720,12 +756,15 @@ pub struct ForwardInput<'a> {
     pub sigma_audio: f32,
     /// Encoded keyframe pictures, usually the first frame and maybe the last.
     pub keyframes: &'a [Keyframe<'a>],
+    /// Reference pictures for Ref2VA (identity references), each one latent frame on its own
+    /// spatial grid, packed before the target streams and shown at the conditioning timestep.
+    pub references: &'a [Reference<'a>],
     /// Pixel frames of the clip, for where the last keyframe sits in time.
     pub frame_count: Option<usize>,
-    /// Seed of the small noise mixed into keyframe latents.
+    /// Seed of the small noise mixed into keyframe and reference latents.
     pub seed: u64,
-    /// How much of a keyframe latent is kept and how much is replaced by noise (0.999 keeps
-    /// almost all of it).
+    /// How much of a keyframe or reference latent is kept and how much is replaced by noise
+    /// (0.999 keeps almost all of it).
     pub visual_cond_noise_aug: f32,
     /// LongTake: this many latent frames at the head of the video latent are the previous
     /// clip's tail, held clean. H3 shows mask-0 rows at the conditioning timestep (not the
@@ -812,7 +851,8 @@ impl Dit {
         let held_v = input.held_video.min(latent_t.saturating_sub(1));
         let held_a = input.held_audio.min(audio_t.saturating_sub(1));
         let audio_cond_t = t_a.max(AUDIO_COND_TIMESTEP);
-        let pinned = !input.keyframes.is_empty() || held_v > 0;
+        // Keyframes, reference pictures and the held head all sit at the conditioning timestep.
+        let pinned = !input.keyframes.is_empty() || !input.references.is_empty() || held_v > 0;
         let mut times = vec![t_v, t_a];
         if pinned && !times.iter().any(|&t| t == cond_t) {
             times.push(cond_t);
@@ -824,7 +864,7 @@ impl Dit {
         let cond_index = if pinned { index_of(cond_t) } else { index_of(t_v) };
         let audio_cond_row = if held_a > 0 { index_of(audio_cond_t) * MODALITIES } else { 0 };
         let rows = (index_of(t_v) * MODALITIES, cond_index * MODALITIES, index_of(t_a) * MODALITIES, audio_cond_row);
-        let layout = Layout::new(input.text_tags, text_len, audio_t, latent_t, latent_h, latent_w, input.keyframes, input.frame_count, rows, (held_v, held_a))?;
+        let layout = Layout::new(input.text_tags, text_len, audio_t, latent_t, latent_h, latent_w, input.keyframes, input.references, input.frame_count, rows, (held_v, held_a))?;
         let time = self.ends.curve.at(&times, &self.device)?;
 
         let text = self.refine_text(input.text)?;
@@ -833,6 +873,17 @@ impl Dit {
         let aug = input.visual_cond_noise_aug;
         for kf in input.keyframes {
             let z = kf.latent.to_dtype(DType::F32)?.to_device(&self.device)?;
+            let mut r = patchify(&z)?;
+            if aug < 1.0 {
+                let noise = cpu_noise(r.dims(), input.seed)?.to_device(&self.device)?.to_dtype(DType::F32)?;
+                r = ((&r * aug as f64)? + (noise * (1.0 - aug) as f64)?)?;
+            }
+            let e = self.ends.video_patch.forward(&r.unsqueeze(0)?)?.to_dtype(DType::BF16)?;
+            pieces.push(e);
+        }
+        // Reference-picture rows, mixed with the same small noise as keyframes.
+        for rf in input.references {
+            let z = rf.latent.to_dtype(DType::F32)?.to_device(&self.device)?;
             let mut r = patchify(&z)?;
             if aug < 1.0 {
                 let noise = cpu_noise(r.dims(), input.seed)?.to_device(&self.device)?.to_dtype(DType::F32)?;
@@ -885,7 +936,7 @@ mod tests {
     fn held_longtake_rows_use_the_conditioning_timestep() -> Result<()> {
         // Time rows: 0 video, 3 keyframe/held video, 6 audio, 9 held audio.
         let rows = (0, 3, 6, 9);
-        let held = Layout::new(None, 2, 10, 4, 2, 2, &[], None, rows, (2, 4))?;
+        let held = Layout::new(None, 2, 10, 4, 2, 2, &[], &[], None, rows, (2, 4))?;
         // Text; the two channels of audio each hold 4 steps then generate 6; the held video
         // head of 2 latent frames is followed by the 2 generated ones.
         assert_eq!(
@@ -896,8 +947,32 @@ mod tests {
         assert_eq!(held.video_span, (22, 26));
         assert_eq!(held.positions.len(), 26);
         // Without a hold everything is denoised at the step's own timestep.
-        let plain = Layout::new(None, 2, 10, 4, 2, 2, &[], None, (0, 0, 6, 0), (0, 0))?;
+        let plain = Layout::new(None, 2, 10, 4, 2, 2, &[], &[], None, (0, 0, 6, 0), (0, 0))?;
         assert_eq!(plain.segments, vec![(0, 2, 1), (2, 22, 8), (22, 26, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_pictures_pack_after_text_and_ahead_of_the_target() -> Result<()> {
+        // One reference picture of 2 x 2 latent (one row on its grid), and one keyframe at frame 0.
+        let r0 = Tensor::zeros((LATENTS, 1, 2, 2), DType::F32, &Device::Cpu)?;
+        let kf = Keyframe { frame_index: 0, latent: &r0 };
+        let refs = [Reference { latent: &r0 }];
+        let layout = Layout::new(None, 2, 10, 4, 2, 2, &[kf], &refs, Some(13), (0, 3, 6, 9), (0, 0))?;
+        // Text; keyframe; the reference picture; target audio; target video.
+        assert_eq!(
+            layout.segments,
+            vec![(0, 2, 1), (2, 3, 3), (3, 4, 3), (4, 24, 8), (24, 28, 0)]
+        );
+        assert_eq!(layout.positions.len(), 28);
+        // Rows come text, keyframe, reference: the keyframe counts from the target timeline's
+        // origin after one slot per reference (t = 3); the reference sits one slot after the
+        // text (t = 2).
+        assert_eq!(layout.positions[2], [3.0, 0.0, 0.0]);
+        assert_eq!(layout.positions[3], [2.0, 0.0, 0.0]);
+        assert!((layout.positions[24][0] - 3.0).abs() < 1e-12);
+        assert_eq!(layout.audio_span, (4, 24));
+        assert_eq!(layout.video_span, (24, 28));
         Ok(())
     }
 }

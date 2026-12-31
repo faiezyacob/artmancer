@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use candle_core::{Device, Tensor};
 
 use crate::audio_vae::AudioVae;
-use crate::dit::{Dit, ForwardInput, Keyframe};
+use crate::dit::{Dit, ForwardInput, Keyframe, Reference};
 use crate::longtake;
 use crate::sampling::{audio_sigma, euler_step, schedule};
 use crate::text::{H3Picture, Text};
@@ -15,6 +15,8 @@ use crate::vae_video::{VideoVaeDecoder, VideoVaeEncoder};
 
 pub const TEXT_ENCODER: &str = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
 pub const DIT: &str = "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+/// The Ref2VA DiT: takes reference pictures (the identity references) beside keyframes.
+pub const DIT_REF: &str = "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 pub const VAE: &str = "vae/minimax_h3_video_vae_fp16.safetensors";
 pub const AUDIO_VAE: &str = "vae/minimax_h3_audio_vae_fp32.safetensors";
 
@@ -31,6 +33,33 @@ pub const CONDITION_KEEP: f32 = 0.999;
 /// DiT blocks that stay on the card while the app makes room for another app, such as a game.
 const RESPECT_BLOCKS: usize = 2;
 
+/// A reference picture for MiniMax H3's reference-to-video (the identity references): the
+/// picture resized to its reference canvas, sides multiples of 32. These are `<Picture 1>`,
+/// `<Picture 2>`... in the prompt, in this order, and every clip of a LongTake gets them.
+pub struct RefPicture<'a> {
+    pub width: usize,
+    pub height: usize,
+    /// RGB bytes, `width * height * 3`.
+    pub rgb: &'a [u8],
+}
+
+/// What the prompt says about the reference pictures, before the user's own words. The first
+/// picture is the person, the second a face close-up, the third a character sheet; the model
+/// keeps what the pictures show and invents what only words describe.
+fn identity_prefix(references: &[RefPicture]) -> String {
+    let notes = [
+        "the same person shown in <Picture 1>",
+        "the face of the same person shown in <Picture 2>",
+        "the same person seen from several angles in <Picture 3>",
+    ];
+    let n = references.len().min(notes.len());
+    if n == 0 {
+        String::new()
+    } else {
+        format!("The subject is {}. ", notes[..n].join(" and "))
+    }
+}
+
 pub struct Request<'a> {
     pub prompt: &'a str,
     pub width: usize,
@@ -43,6 +72,8 @@ pub struct Request<'a> {
     pub first: Option<&'a [u8]>,
     /// RGB bytes of the frame the clip ends on, if one was given besides the first.
     pub last: Option<&'a [u8]>,
+    /// Identity references, given to the clip as `<Picture 1..>` (needs the ref2va model).
+    pub references: &'a [RefPicture<'a>],
 }
 
 /// A long video made in clips with ComfyUI-H3-LongTake's clip chain.
@@ -59,6 +90,8 @@ pub struct LongRequest<'a> {
     pub first: Option<&'a [u8]>,
     /// RGB bytes of the last frame of the last clip, if the video ends on one.
     pub last: Option<&'a [u8]>,
+    /// Identity references, given to every clip as `<Picture 1..>` (needs the ref2va model).
+    pub references: &'a [RefPicture<'a>],
 }
 
 /// The frames of one clip, RGB, `width * height * 3` bytes each, and its sound.
@@ -188,6 +221,34 @@ impl Engine {
         Self::new(&root.join(TEXT_ENCODER), &root.join(DIT), &root.join(VAE), audio.exists().then_some(audio.as_path()), device, resident)
     }
 
+    /// The reference pictures as Ref2VA latents, one latent frame each, encoded once and
+    /// reused for every clip of a LongTake.
+    fn encode_references(
+        &self,
+        references: &[RefPicture],
+        tell: &mut impl FnMut(Phase),
+    ) -> candle_core::Result<Vec<Tensor>> {
+        if references.is_empty() {
+            return Ok(Vec::new());
+        }
+        tell(Phase::Loading("the reference pictures", 0.0));
+        let encoder = VideoVaeEncoder::load(&self.vae, &self.device)?;
+        let mut latents = Vec::with_capacity(references.len());
+        for r in references {
+            if r.width % 32 != 0 || r.height % 32 != 0 {
+                candle_core::bail!("a reference picture must have both sides a multiple of 32, not {} x {}", r.width, r.height)
+            }
+            if r.rgb.len() != r.width * r.height * 3 {
+                candle_core::bail!("a reference picture of {} x {} has {} bytes, expected {}", r.width, r.height, r.rgb.len(), r.width * r.height * 3)
+            }
+            // [1, 24, 1, H/16, W/16] -> [24, 1, H/16, W/16], as the DiT's reference rows take it.
+            latents.push(encoder.encode_frame(r.rgb, r.width, r.height)?.squeeze(0)?.contiguous()?);
+        }
+        drop(encoder);
+        self.device.synchronize()?;
+        Ok(latents)
+    }
+
     /// Makes one clip. `stopped` is asked between steps; when it says yes, the clip is dropped and
     /// `None` is returned. On the first call the text encoder, the DiT and the VAE are read from disk.
     pub fn generate(
@@ -204,7 +265,8 @@ impl Engine {
         if let Some(rgb) = req.last {
             keyframes.push((frames.saturating_sub(1), rgb));
         }
-        let Some(made) = self.generate_clip(req.prompt, req.width, req.height, req.frames, req.steps, req.seed, &keyframes, None, &mut tell, &mut stopped)? else {
+        let reference_latents = self.encode_references(req.references, &mut tell)?;
+        let Some(made) = self.generate_clip(req.prompt, req.width, req.height, req.frames, req.steps, req.seed, &keyframes, req.references, &reference_latents, None, &mut tell, &mut stopped)? else {
             return Ok(None);
         };
         Ok(Some(made.clip))
@@ -232,6 +294,8 @@ impl Engine {
         let video_steps = longtake::latent_steps_for_frames(longtake::CONTEXT_FRAMES)
             .ok_or_else(|| candle_core::Error::msg("the LongTake context is not a whole number of latent steps"))?;
         let audio_steps = longtake::audio_latent_frames(longtake::CONTEXT_FRAMES);
+        // The identity references are encoded once and given to every clip.
+        let reference_latents = self.encode_references(req.references, &mut tell)?;
 
         let mut all_frames: Vec<Vec<u8>> = Vec::with_capacity(total_frames);
         let mut all_audio: Option<Vec<i16>> = self.audio_vae.as_ref().map(|_| Vec::new());
@@ -261,7 +325,7 @@ impl Engine {
                 (Some(video), Some(audio)) => Some(Anchor { video, audio, audio_frames: audio.dim(3)? }),
                 _ => None,
             };
-            let Some(made) = self.generate_clip(block, req.width, req.height, c.frames, req.steps, req.seed.wrapping_add(c.index as u64), &keyframes, anchor, &mut tell, &mut stopped)? else {
+            let Some(made) = self.generate_clip(block, req.width, req.height, c.frames, req.steps, req.seed.wrapping_add(c.index as u64), &keyframes, req.references, &reference_latents, anchor, &mut tell, &mut stopped)? else {
                 return Ok(None);
             };
             let Generated { clip, video, audio } = made;
@@ -316,6 +380,8 @@ impl Engine {
         steps: usize,
         seed: u64,
         keyframe_pictures: &[(usize, &[u8])],
+        references: &[RefPicture],
+        reference_latents: &[Tensor],
         anchor: Option<Anchor<'_>>,
         tell: &mut impl FnMut(Phase),
         stopped: &mut impl FnMut() -> bool,
@@ -323,11 +389,16 @@ impl Engine {
         if !width.is_multiple_of(32) || !height.is_multiple_of(32) {
             candle_core::bail!("the sides must be multiples of 32, not {width} x {height}")
         }
+        if references.len() != reference_latents.len() {
+            candle_core::bail!("{} reference pictures but {} reference latents", references.len(), reference_latents.len())
+        }
         let frames = clip_frames(frames_asked);
         let (latent_t, audio_t) = (latent_frames(frames), (frames as f64 / FPS as f64 * 40.0).round() as usize);
         let (lat_h, lat_w) = (height / 16, width / 16);
 
-        // 1. the prompt (with the keyframe pictures for the text encoder), read from disk then dropped
+        // 1. the prompt, read from disk then dropped. With reference pictures the text encoder
+        // sees those as <Picture 1..> and the keyframes only act as latent conditions, as H3's
+        // own Ref2VA tokenizer does; without them it sees the keyframe pictures.
         tell(Phase::Loading("the text encoder", 0.0));
         let text = Text::load(&self.text_encoder, crate::TOKENIZER_JSON, &self.device)?;
         let mut pictures: Vec<H3Picture> = Vec::new();
@@ -336,10 +407,16 @@ impl Engine {
             if rgb.len() != width * height * 3 {
                 candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), width * height * 3)
             }
-            pictures.push(H3Picture { width, height, rgb });
+            if references.is_empty() {
+                pictures.push(H3Picture { width, height, rgb });
+            }
             keyframe_roles.push(frame_index);
         }
-        let cond = text.encode(prompt, &pictures)?;
+        for r in references {
+            pictures.push(H3Picture { width: r.width, height: r.height, rgb: r.rgb });
+        }
+        let prompt = format!("{}{prompt}", identity_prefix(references));
+        let cond = text.encode(&prompt, &pictures)?;
         drop(text);
         self.device.synchronize()?;
 
@@ -430,6 +507,7 @@ impl Engine {
             let (sigma_a, sigma_a_next) = (audio_sigma(sigma), audio_sigma(sigma_next));
             let conditions: Vec<Keyframe> =
                 keyframe_roles.iter().zip(&keyframes).map(|(&frame_index, latent)| Keyframe { frame_index, latent }).collect();
+            let ref_rows: Vec<Reference> = reference_latents.iter().map(|latent| Reference { latent }).collect();
             let input = ForwardInput {
                 video: &x_v,
                 audio: &x_a,
@@ -438,6 +516,7 @@ impl Engine {
                 sigma_video: sigma,
                 sigma_audio: sigma_a,
                 keyframes: &conditions,
+                references: &ref_rows,
                 frame_count: Some(frames),
                 seed,
                 visual_cond_noise_aug: CONDITION_KEEP,

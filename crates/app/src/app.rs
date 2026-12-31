@@ -153,6 +153,8 @@ enum Pick {
     FirstFrame,
     LastFrame,
     Reference,
+    /// An identity picture for a MiniMax H3 video (Ref2VA).
+    Identity,
 }
 
 /// A picture to work from.
@@ -359,6 +361,9 @@ pub struct App {
     /// The pictures the next MiniMax H3 clip starts from and ends on, for image-to-video.
     h3_first: Option<Keyframe>,
     h3_last: Option<Keyframe>,
+    /// Identity pictures for Ref2VA, given to every clip so the face stays the same: the
+    /// person, a face close-up, a character sheet, in `<Picture 1..>` order.
+    h3_refs: Vec<Keyframe>,
     /// The picture slot that is being picked from the gallery, while the picker is open.
     generated_pick: Option<Pick>,
     /// Whether `size` and `custom` hold MiniMax H3's choice rather than a picture model's.
@@ -462,6 +467,7 @@ impl App {
             videos: HashMap::new(),
             h3_first: None,
             h3_last: None,
+            h3_refs: Vec::new(),
             generated_pick: None,
             video_sized: false,
         };
@@ -1250,6 +1256,23 @@ impl App {
             }
             return;
         };
+        let references: Vec<PathBuf> = self.h3_refs.iter().map(|k| k.file.clone()).collect();
+        let model = if references.is_empty() {
+            model
+        } else {
+            // Identity pictures are read by the Ref2VA model; the plain model has no reference input.
+            let Some(ref_model) = self.chosen(Part::H3Ref).cloned() else {
+                self.waiting = self.looking.is_some();
+                if self.waiting {
+                    self.notice = Some("Still looking for the MiniMax H3 reference model. Your video starts as soon as it is found.".into());
+                } else {
+                    self.open_downloads();
+                    self.notice = Some("Identity pictures use the MiniMax H3 reference model (Ref2VA), which is not downloaded. Settings can download it, or take the identity pictures away to make the video as it is.".into());
+                }
+                return;
+            };
+            ref_model
+        };
         if self.enhances() && self.enhanced.as_ref() != Some(&self.prompt) && self.has_idea() {
             if self.writer().is_some() {
                 return self.enhance(true);
@@ -1323,6 +1346,7 @@ impl App {
             loras,
             first: self.h3_first.as_ref().map(|k| k.file.clone()),
             last: self.h3_last.as_ref().map(|k| k.file.clone()),
+            references,
             upscale,
         });
         self.worker.start_job(Job::Video(order));
@@ -1396,6 +1420,85 @@ impl App {
         }
     }
 
+    /// Uses a picture as one of the identity references of the next video. False and a notice if
+    /// it can't be read or there are three already.
+    fn add_identity_ref(&mut self, ctx: &egui::Context, file: PathBuf) -> bool {
+        if self.h3_refs.len() >= 3 {
+            self.notice = Some("Three identity pictures are enough: the person, a face close-up, a character sheet.".into());
+            return false;
+        }
+        match gallery::open(&file) {
+            Ok(img) => {
+                let texture = ctx.load_texture("identity picture", gallery::for_screen(img.thumbnail(256, 256).into_rgb8()), egui::TextureOptions::LINEAR);
+                self.h3_refs.push(Keyframe { file, texture });
+                self.notice = None;
+                true
+            }
+            Err(e) => {
+                self.notice = Some(format!("This image can't be read: {e}"));
+                false
+            }
+        }
+    }
+
+    /// The identity pictures for Ref2VA: up to three (the person, a face close-up, a character
+    /// sheet), given to every clip so the face stays the same. Without them the plain model is used.
+    fn video_identity_line(&mut self, ui: &mut egui::Ui) {
+        const SIDE: f32 = 56.0;
+        const NOTES: [&str; 3] = [
+            "Picture 1: the person, as a whole picture or a character sheet",
+            "Picture 2: a close-up of the same person's face",
+            "Picture 3: a character sheet, several views of the same person",
+        ];
+        let ctx = ui.ctx().clone();
+        let (mut load, mut from_generated) = (false, false);
+        let mut remove: Option<usize> = None;
+        line(ui, "Identity", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.h3_refs.len() < 3 {
+                    load |= action(ui, &icons::LOAD, "Load image", true).on_hover_text(NOTES[self.h3_refs.len()]).clicked();
+                    from_generated |= action(ui, &icons::GALLERY, "From generated", true).on_hover_text("Uses an image you made").clicked();
+                } else {
+                    ui.label(theme::muted("Three pictures"));
+                }
+            });
+            if !self.h3_refs.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (n, k) in self.h3_refs.iter().enumerate() {
+                        ui.vertical(|ui| {
+                            let (area, r) = ui.allocate_exact_size(Vec2::splat(SIDE), Sense::hover());
+                            square(ui, &k.texture, area);
+                            r.on_hover_ui(|ui| {
+                                ui.label(format!("{}.", NOTES[n]));
+                                drop(ui.add(egui::Image::from_texture(&k.texture).max_size(Vec2::splat(256.0))));
+                            });
+                            if icon_button(ui, "Takes the picture away", &icons::TRASH).clicked() {
+                                remove = Some(n);
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(theme::muted(
+                    "Given to every clip so the face stays the same: Picture 1 the person, Picture 2 a face close-up, Picture 3 a character sheet. Needs the MiniMax H3 reference model.",
+                ));
+            }
+        });
+        if load {
+            let dialog = rfd::FileDialog::new().set_title("Identity picture").add_filter("Image", &["png", "jpg", "jpeg", "webp"]);
+            if let Some(f) = dialog.pick_file() {
+                self.add_identity_ref(&ctx, f);
+            }
+        }
+        if from_generated {
+            self.pick_generated(Pick::Identity);
+        }
+        if let Some(n) = remove {
+            self.h3_refs.remove(n);
+        }
+    }
+
     /// Opens the picker of pictures made in the app for one of the picture slots.
     fn pick_generated(&mut self, pick: Pick) {
         self.gallery.refresh();
@@ -1409,6 +1512,7 @@ impl App {
             Pick::FirstFrame => ("FIRST FRAME FROM GENERATED", "Pick a picture you made for the first frame."),
             Pick::LastFrame => ("LAST FRAME FROM GENERATED", "Pick a picture you made for the last frame."),
             Pick::Reference => ("REFERENCE FROM GENERATED", "Pick a picture you made to use as your reference."),
+            Pick::Identity => ("IDENTITY PICTURE FROM GENERATED", "Pick a picture you made of the person the video should show, the same in every clip."),
         };
         let look = egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::LINE)).inner_margin(Margin::same(24));
         let id = egui::Id::unique("generated picker");
@@ -1417,6 +1521,7 @@ impl App {
             Pick::FirstFrame => self.h3_first.as_ref().map(|k| k.file.clone()),
             Pick::LastFrame => self.h3_last.as_ref().map(|k| k.file.clone()),
             Pick::Reference => self.references.first().map(|r| r.file.clone()),
+            Pick::Identity => None,
         };
         let mut picked: Option<PathBuf> = None;
         let mut open = true;
@@ -1474,6 +1579,9 @@ impl App {
                     self.set_keyframe(ctx, pick == Pick::FirstFrame, file);
                 }
                 Pick::Reference => self.add_references(ctx, vec![file]),
+                Pick::Identity => {
+                    self.add_identity_ref(ctx, file);
+                }
             }
             self.generated_pick = None;
         } else if !open || modal.should_close() {
@@ -1486,6 +1594,7 @@ impl App {
         self.video_keyframe_line(ui, "First frame", true);
         if !self.zen() {
             self.video_keyframe_line(ui, "Last frame", false);
+            self.video_identity_line(ui);
         }
         if self.zen() {
             line(ui, "Length", |ui| {

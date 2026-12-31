@@ -41,6 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frame_count: None,
         seed: 1,
         visual_cond_noise_aug: minimax_h3::pipeline::CONDITION_KEEP,
+        references: &[],
         held_video: 0,
         held_audio: 0,
     };

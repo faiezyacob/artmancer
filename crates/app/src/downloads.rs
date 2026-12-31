@@ -71,7 +71,7 @@ fn remote(&(part, path, size, sha256): &(Part, &str, u64, &str)) -> RemoteFile {
     }
 }
 
-const SETS: [Set; 11] = [
+const SETS: [Set; 12] = [
     Set {
         name: "Krea 2 Turbo",
         what: "Everything to make images: model, text encoder and VAE",
@@ -173,6 +173,16 @@ const SETS: [Set; 11] = [
             (Part::H3AudioVae, "vae/minimax_h3_audio_vae_fp32.safetensors", 605_254_808, "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"),
             (Part::H3Text, "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", 27_141_342_152, "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923"),
             (Part::H3, "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", 20_970_379_616, "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"),
+        ],
+    },
+    Set {
+        name: "MiniMax H3 references (Ref2VA)",
+        what: "For keeping a face the same across a video: lets MiniMax H3 read identity pictures (the person, a face close-up, a sheet). Optional; only used when identity pictures are given",
+        licence: ("MiniMax H3 Community License", "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE"),
+        repo: H3.0,
+        commit: H3.1,
+        files: &[
+            (Part::H3Ref, "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", 20_970_379_616, "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779"),
         ],
     },
     Set {

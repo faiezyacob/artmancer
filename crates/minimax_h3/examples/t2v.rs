@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seed = env_num("H3_SEED", 1234) as u64;
     let first = keyframe("H3_FIRST", width, height)?;
     let last = keyframe("H3_LAST", width, height)?;
-    let request = Request { prompt: &prompt, width, height, frames, steps, seed, first: first.as_deref(), last: last.as_deref() };
+    let request = Request { prompt: &prompt, width, height, frames, steps, seed, first: first.as_deref(), last: last.as_deref(), references: &[] };
     std::fs::create_dir_all(&out)?;
     eprintln!(
         "T2V {}x{}, {} frames, {} steps, seed {}{}{}",
