@@ -1421,7 +1421,9 @@ impl App {
             let saved = self.settings.h3_size.filter(|&(w, h)| video::is_size(w, h)).map(|(w, h)| Size { w, h });
             let size = if video::is_size(self.size.w, self.size.h) { self.size } else { saved.unwrap_or(Size { w: video::ZEN.0, h: video::ZEN.1 }) };
             let frames = if long { minimax_h3::longtake::CLIP_FRAMES } else { self.h3_frames() };
-            (size, frames, self.steps.clamp(1, 100))
+            // A model with a turbo LoRA baked in runs in 8 steps by itself.
+            let steps = if models::h3_baked_turbo(&model) { 8 } else { self.steps.clamp(1, 100) };
+            (size, frames, steps)
         };
         let long_seconds = long.then(|| self.h3_long_seconds());
         self.size = size;
@@ -1564,6 +1566,11 @@ impl App {
             return;
         }
         let ref2va = self.h3_uses_ref2va();
+        // The model already has its turbo LoRA baked in: adding another would double it.
+        let model = if ref2va { self.chosen(Part::H3Ref) } else { self.chosen(Part::H3) };
+        if model.is_some_and(|p| models::h3_baked_turbo(p)) {
+            return;
+        }
         let active = self.settings.h3_loras.iter().any(|(p, s)| *s > 0.0 && models::quick(p).is_some() && !(ref2va && models::h3_fl2va_turbo(p)));
         if active {
             return;
@@ -1825,6 +1832,19 @@ impl App {
         ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
         ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2, the picture LoRA you pick and your Character, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
+        // Which video model this pane will run on, and why: FL2VA, or Ref2VA when identity
+        // pictures or a Ref2VA-trained LoRA are on.
+        let ref2va_now = self.h3_uses_ref2va();
+        let video_model = if ref2va_now { self.chosen(Part::H3Ref) } else { self.chosen(Part::H3) };
+        let baked_turbo = video_model.is_some_and(|p| models::h3_baked_turbo(p));
+        if let Some(m) = video_model {
+            let (kind, why) = if ref2va_now {
+                ("Ref2VA", "Ref2VA, because identity pictures or a Ref2VA-trained LoRA are on. Pick the Ref2VA model in the sidebar.")
+            } else {
+                ("FL2VA", "FL2VA, because no identity pictures and no Ref2VA-trained LoRA are on.")
+            };
+            ui.label(theme::muted(format!("Video model: {} ({kind}{})", models::name(m), if baked_turbo { ", turbo baked in" } else { "" }))).on_hover_text(why);
+        }
         ui.add_space(8.0);
         let big = ui.add_enabled(idle, egui::Button::new(RichText::new("Make random video").color(theme::INK)).fill(theme::YELLOW).min_size(Vec2::new(ui.available_width(), 38.0)));
         if big.on_hover_text("Rolls a new idea and makes it: the prompt, the first frame, then the video").clicked() {
@@ -2009,12 +2029,16 @@ impl App {
             if switch(ui, &mut turbo, idle, "Auto turbo", "Auto turbo").changed() {
                 turbo_changed = true;
             }
-            ui.label(theme::muted(match (turbo, self.video_turbo()) {
-                (true, Some(t)) => format!("{} (8 steps)", models::name(&t)),
-                (true, None) => format!("none found, {} steps", self.steps),
-                (false, _) => format!("off, {} steps", self.steps),
+            ui.label(theme::muted(if baked_turbo {
+                "baked into the model (8 steps)".to_string()
+            } else {
+                match (turbo, self.video_turbo()) {
+                    (true, Some(t)) => format!("{} (8 steps)", models::name(&t)),
+                    (true, None) => format!("none found, {} steps", self.steps),
+                    (false, _) => format!("off, {} steps", self.steps),
+                }
             }))
-            .on_hover_text("On: a few-step (turbo) LoRA for your video model is turned on for the video when none is on (8 steps instead of 20). Off: no turbo LoRA is added; the steps are your own, or 20 without one.");
+            .on_hover_text("On: a few-step (turbo) LoRA for your video model is turned on for the video when none is on (8 steps instead of 20). Off: no turbo LoRA is added; the steps are your own, or 20 without one. A model with turbo baked in always runs in 8 steps and gets no turbo LoRA on top.");
         });
         if loras.is_empty() {
             ui.add_space(4.0);
@@ -5116,6 +5140,10 @@ impl App {
                 let mut files: Vec<(Part, &str)> = vec![(parts[0], "Model file"), (parts[1], "Text encoder"), (parts[2], if self.video() { "Video VAE" } else { "VAE" })];
                 if self.video() {
                     files.push((Part::H3AudioVae, "Audio VAE"));
+                    // Which Ref2VA model identity pictures and Ref2VA LoRAs run on.
+                    if !self.found.all(Part::H3Ref).is_empty() {
+                        files.push((Part::H3Ref, "Ref2VA model"));
+                    }
                 }
                 // What is missing must not hide in Zen mode.
                 let missing = |app: &Self, part| app.looking.is_none() && app.chosen(part).is_none();

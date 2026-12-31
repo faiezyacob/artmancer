@@ -251,6 +251,14 @@ pub fn quick(file: &Path) -> Option<usize> {
     before.or_else(|| ["turbo", "lightning", "distill", "dmd", "lcm"].iter().any(|w| name.contains(w)).then_some(8))
 }
 
+/// Whether an H3 model file has a few-step (turbo) LoRA baked into its weights, so it runs in
+/// 8 steps by itself and no turbo LoRA should be stacked on top of it (for example the
+/// "TurboFusion8s" or "8stepTURBO" merges).
+pub fn h3_baked_turbo(file: &Path) -> bool {
+    let name = name(file).to_lowercase();
+    ["turbofusion", "turbo-fusion", "turbo_fusion", "8step", "8-step", "turbo-hybrid", "turbo_hybrid"].iter().any(|w| name.contains(w))
+}
+
 /// Whether this is a few-step (turbo, distilled) LoRA made for the FL2VA model only. Identity
 /// pictures run on Ref2VA, which has its own turbo LoRAs; a FL2VA one does not suit it.
 pub fn h3_fl2va_turbo(file: &Path) -> bool {
