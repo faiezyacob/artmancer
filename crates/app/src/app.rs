@@ -2491,7 +2491,9 @@ impl App {
         if !showing {
             return;
         }
-        let center = Pos2::new(area.right() - 28.0, area.top() + 28.0);
+        let shape = self.preview_shape();
+        let picture = fit(Vec2::new(shape.x.max(1.0), shape.y.max(1.0)), area);
+        let center = Pos2::new(picture.right() - 28.0, picture.top() + 28.0);
         if overlay_button(ui, center, "Pop out the preview into its own window", &icons::POPOUT) {
             let shape = self.preview_shape();
             self.open_popout(ui.ctx(), shape);
@@ -2583,7 +2585,7 @@ impl App {
                                 self.loading_clip(ui, media, i);
                             }
                         }
-                        VideoState::None => self.popout_picture(ui, media),
+                        VideoState::None => self.popout_picture(ui, media, true),
                     },
                 }
                 // The same square bullets as the main app, to change to another picture or clip.
@@ -2647,7 +2649,7 @@ impl App {
         p.text(under, Align2::LEFT_CENTER, below, FontId::proportional(14.5), theme::TEXT);
     }
 
-    fn popout_picture(&mut self, ui: &mut egui::Ui, area: Rect) {
+    fn popout_picture(&mut self, ui: &mut egui::Ui, area: Rect, popout: bool) {
         let Some(i) = self.gallery.shown else { return };
         self.gallery.want_full(i);
         let (mut save, mut view, mut about, mut away, mut shut) = (false, false, false, false, false);
@@ -2660,9 +2662,7 @@ impl App {
             let shape = picture.size.map_or(texture.resolution_vec2(), |s| Vec2::new(s.w as f32, s.h as f32));
             let rect = fit(shape, area);
             egui::Image::from_texture(texture).paint_at(ui, rect);
-            let width = rect.width().max(400.0).min(area.width());
-            let left = (rect.center().x - width / 2.0).min(area.right() - width).max(area.left());
-            let row = Rect::from_min_size(Pos2::new(left, rect.bottom() + 10.0), Vec2::new(width, 36.0));
+            let (row, width) = info_row(area, rect, popout);
             ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
                 let size = picture.size.map_or(String::new(), |s| format!("{} × {}", s.w, s.h));
                 if let Some(seed) = picture.seed {
@@ -2839,9 +2839,7 @@ impl App {
             ui.add_enabled_ui(has_sound, |ui| mute |= icon_button(ui, hint, icon).clicked());
             volume = bar(ui, 80.0, player.shown_volume(), "Drag to change the loudness", has_sound);
         });
-        let width = rect.width().max(400.0).min(area.width());
-        let left = (rect.center().x - width / 2.0).min(area.right() - width).max(area.left());
-        let row = Rect::from_min_size(Pos2::new(left, rect.bottom() + 10.0), Vec2::new(width, 36.0));
+        let (row, _) = info_row(area, rect, popout);
         let (mut about, mut remove, mut reveal, mut shut) = (false, false, false, false);
         ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.label(format!("{} × {}", clip.width, clip.height));
@@ -7741,6 +7739,19 @@ pub fn new_seed() -> u32 {
 pub fn fit(shape: Vec2, area: Rect) -> Rect {
     let scale = (area.width() / shape.x).min(area.height() / shape.y);
     Rect::from_center_size(area.center(), shape * scale)
+}
+
+/// The line of details and buttons under the picture. In the popout window it sits in the
+/// bottom band of the window, across its full width, so it stays put when the window changes size.
+fn info_row(area: Rect, picture: Rect, popout: bool) -> (Rect, f32) {
+    if popout {
+        let width = (area.width() - 24.0).max(1.0);
+        let row = Rect::from_min_size(Pos2::new(area.left() + 12.0, area.bottom() + 8.0), Vec2::new(width, 36.0));
+        return (row, width);
+    }
+    let width = picture.width().max(400.0).min(area.width());
+    let left = (picture.center().x - width / 2.0).min(area.right() - width).max(area.left());
+    (Rect::from_min_size(Pos2::new(left, picture.bottom() + 10.0), Vec2::new(width, 36.0)), width)
 }
 
 /// In the menu of a picture: puts its prompt in the box.
