@@ -4393,6 +4393,52 @@ impl App {
     }
 
     /// The files of one kind, from the folders in the settings.
+    /// The sidebar's one MiniMax H3 model menu: every FL2VA and Ref2VA model found, with its
+    /// kind and whether turbo is baked in. Picking one sets the same choice as the VIDEO pane.
+    fn video_model_menu(&mut self, ui: &mut egui::Ui) {
+        let fl2va: Vec<PathBuf> = self.found.all(Part::H3).to_vec();
+        let ref2va: Vec<PathBuf> = self.found.all(Part::H3Ref).to_vec();
+        let ref2va_now = self.h3_uses_ref2va();
+        let current = if ref2va_now { self.chosen(Part::H3Ref).cloned() } else { self.chosen(Part::H3).cloned() };
+        let mut picked: Option<(PathBuf, Part)> = None;
+        line(ui, "Video model", |ui| {
+            let text = match &current {
+                Some(f) => {
+                    let kind = if ref2va_now { "Ref2VA" } else { "FL2VA" };
+                    let baked = if models::h3_baked_turbo(f) { ", turbo baked in" } else { "" };
+                    format!("{} ({kind}{baked})", models::name(f))
+                }
+                None => "Not found yet".into(),
+            };
+            let button = dropdown(ui, &text, if current.is_some() { theme::TEXT } else { theme::WARN });
+            let button = button.on_hover_text("The MiniMax H3 model the next video runs on: PinkCherry and other FL2VA models, or Singularity x 10Eros and other Ref2VA models. Picking one here is the same as picking it in the VIDEO pane.");
+            egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
+                ui.set_width(460.0);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if fl2va.is_empty() && ref2va.is_empty() {
+                        ui.label(theme::muted("No MiniMax H3 models found yet"));
+                    }
+                    for (files, part, tag) in [(&fl2va, Part::H3, "FL2VA"), (&ref2va, Part::H3Ref, "Ref2VA")] {
+                        for f in files {
+                            let about = if models::h3_baked_turbo(f) { format!("{tag}, turbo baked in (8 steps)") } else { tag.to_string() };
+                            if choice_row(ui, &models::name(f), &about, current.as_ref() == Some(f)).clicked() {
+                                picked = Some((f.clone(), part));
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        if let Some((f, part)) = picked {
+            self.settings.h3_pick = Some(f.clone());
+            self.settings.files.insert(part, f);
+            self.save_settings();
+            self.follow_files();
+        }
+    }
+
     fn file_menu(&mut self, ui: &mut egui::Ui, part: Part, title: &str) {
         line(ui, title, |ui| {
             let all: Vec<PathBuf> = self.found.all(part).iter().filter(|f| self.is_supported_part_file(part, f)).cloned().collect();
@@ -5186,14 +5232,14 @@ impl App {
             }
             ui.add_enabled_ui(!self.writing(), |ui| {
                 let parts = self.family().parts();
-                let mut files: Vec<(Part, &str)> = vec![(parts[0], "Model file"), (parts[1], "Text encoder"), (parts[2], if self.video() { "Video VAE" } else { "VAE" })];
-                if self.video() {
-                    files.push((Part::H3AudioVae, "Audio VAE"));
-                    // Which Ref2VA model identity pictures and Ref2VA LoRAs run on.
-                    if !self.found.all(Part::H3Ref).is_empty() {
-                        files.push((Part::H3Ref, "Ref2VA model"));
-                    }
-                }
+                let video = self.video();
+                // In MiniMax H3 the model is one menu over both kinds: FL2VA models (PinkCherry)
+                // and Ref2VA models (Singularity x 10Eros).
+                let files: Vec<(Part, &str)> = if video {
+                    vec![(Part::H3Text, "Text encoder"), (Part::H3Vae, "Video VAE"), (Part::H3AudioVae, "Audio VAE")]
+                } else {
+                    vec![(parts[0], "Model file"), (parts[1], "Text encoder"), (parts[2], "VAE")]
+                };
                 // What is missing must not hide in Zen mode.
                 let missing = |app: &Self, part| app.looking.is_none() && app.chosen(part).is_none();
                 for &(part, title) in &files {
@@ -5201,10 +5247,16 @@ impl App {
                         self.file_menu(ui, part, title);
                     }
                 }
+                if video && self.looking.is_none() && self.chosen(Part::H3).is_none() && self.chosen(Part::H3Ref).is_none() {
+                    self.file_menu(ui, Part::H3, "Video model");
+                }
                 if !missing(self, parts[0]) {
                     self.family_line(ui);
                 }
-                if self.video() {
+                if video {
+                    if !self.zen() {
+                        self.video_model_menu(ui);
+                    }
                     self.video_lines(ui);
                 } else {
                     self.style_line(ui);
