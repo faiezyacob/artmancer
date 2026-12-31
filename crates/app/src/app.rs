@@ -230,9 +230,21 @@ impl VideoIdea {
 
 #[derive(Clone)]
 enum PlanStep {
-    /// The writer is planning the video prompt; this is used if it writes nothing.
-    Planning { fallback: String },
-    /// The prompt is planned and the first frame is being drawn by the picture model.
+    /// The writer is planning the video prompt; this is used if it writes nothing. The brief is
+    /// kept for the writer's second pass, which writes the opening frame's still prompt.
+    Planning { fallback: String, brief: String },
+    /// The video prompt is written; the writer is describing the opening frame from it: only
+    /// what is visible in the first moment, with the video's own camera view and starting pose.
+    OpeningFrame {
+        video_prompt: String,
+        was_enhance: bool,
+        previous_size: Option<(u32, u32)>,
+        previous_loras: Vec<(PathBuf, f64)>,
+        previous_character: bool,
+        previous_style: Option<String>,
+    },
+    /// The video prompt and the opening frame's prompt are ready and the picture model is
+    /// drawing the first frame.
     FirstFrame {
         video_prompt: String,
         was_enhance: bool,
@@ -240,6 +252,11 @@ enum PlanStep {
         previous_size: Option<(u32, u32)>,
         /// The picture LoRAs the user had, put back once the first frame is made.
         previous_loras: Vec<(PathBuf, f64)>,
+        /// The Character panel switch, off while the first frame is drawn so its portrait
+        /// template does not fight the video's framing and pose.
+        previous_character: bool,
+        /// The picture style the user had, put back once the first frame is made.
+        previous_style: Option<String>,
     },
 }
 
@@ -1629,7 +1646,7 @@ impl App {
         );
         let what = matched.clone().or_else(|| self.settings.h3_video_lora.as_ref().map(|p| models::name(p))).unwrap_or_else(|| idea.action.clone());
         let what = if what.trim().is_empty() { "the idea".to_string() } else { what };
-        self.video_plan = Some(VideoPlan { what, previous: self.prompt.clone(), step: PlanStep::Planning { fallback } });
+        self.video_plan = Some(VideoPlan { what, previous: self.prompt.clone(), step: PlanStep::Planning { fallback, brief: brief.clone() } });
         self.stage = Stage::Writing;
         self.idea = None;
         self.for_studio = false;
@@ -1646,19 +1663,62 @@ impl App {
         });
     }
 
-    /// The writer has finished the planned prompt: draw the first frame with Krea 2, the
-    /// Character panel and the Karina LoRA, in the video's shape.
-    fn first_frame_for_plan(&mut self, written: String) {
-        self.stopping = false;
-        let Some(plan) = self.video_plan.take() else { return };
-        let PlanStep::Planning { fallback } = plan.step.clone() else {
+    /// The writer has finished the video prompt. Before drawing anything, the writer describes
+    /// the opening frame from it: a still of the first moment only, with the same camera view,
+    /// place, light and starting pose, so the picture and the clip show the same scene.
+    fn plan_opening_frame(&mut self, written: String) {
+        let Some(mut plan) = self.video_plan.take() else { return };
+        let PlanStep::Planning { fallback, brief } = plan.step.clone() else {
             self.video_plan = Some(plan);
             return;
         };
         let video_prompt = if written.trim().is_empty() { fallback } else { written };
-        // The first frame is the opening moment of the video: the pose it starts from, not
-        // mid-movement, so the clip carries on from it without a jump.
-        let still = format!("A single still photograph of the opening moment of this scene, the subject in its starting pose before the movement begins. {video_prompt}");
+        let Some(text_encoder) = self.writer().cloned() else {
+            self.prompt = plan.previous;
+            self.notice = Some("Describing the opening frame needs a model that writes, such as the Krea 2 text encoder.".into());
+            self.stage = Stage::Idle;
+            return;
+        };
+        plan.step = PlanStep::OpeningFrame {
+            video_prompt: video_prompt.clone(),
+            was_enhance: self.settings.enhance,
+            previous_size: self.settings.size,
+            previous_loras: self.settings.loras.clone(),
+            previous_character: self.settings.character.on,
+            previous_style: self.settings.style.clone(),
+        };
+        self.video_plan = Some(plan);
+        self.stage = Stage::Writing;
+        let idea = format!("{brief}\n\nThe video clip starts from this first frame. Its prompt:\n{video_prompt}");
+        self.worker.start_job(Job::Enhance {
+            text_encoder,
+            task: Some(krea2::write::opening_task().to_string()),
+            words: krea2::write::USUAL_WORDS,
+            idea: idea,
+            avoid: String::new(),
+            more: String::new(),
+            reference: None,
+            seed: new_seed().into(),
+        });
+    }
+
+    /// The writer has finished the opening frame's prompt: draw it with Krea 2 in the video's
+    /// shape. The Character panel and the sidebar style are switched off for this picture: the
+    /// writer's prompt already has the person, the place and the video's own framing, and the
+    /// Character panel's portrait template would fight them.
+    fn first_frame_for_plan(&mut self, written: String) {
+        self.stopping = false;
+        let Some(plan) = self.video_plan.take() else { return };
+        let PlanStep::OpeningFrame { video_prompt, was_enhance, previous_size, previous_loras, previous_character, previous_style } = plan.step.clone() else {
+            self.video_plan = Some(plan);
+            return;
+        };
+        // If the writer gave nothing usable, fall back to a plain still of the video's opening.
+        let still = if written.trim().is_empty() {
+            format!("A single still photograph of the opening moment of this scene, the subject in its starting pose before the movement begins. {video_prompt}")
+        } else {
+            written
+        };
         // A picture in the shape of the video, about 1 MP: the first frame is cropped to the video's shape.
         let video_size = self.settings.h3_size.filter(|&(w, h)| video::is_size(w, h)).map(|(w, h)| Size { w, h }).unwrap_or(Size { w: video::ZEN.0, h: video::ZEN.1 });
         let want = video_size.w as f32 / video_size.h as f32;
@@ -1671,11 +1731,8 @@ impl App {
             .copied()
             .unwrap_or(sizes::SHAPES[0]);
         let picture = sizes::of_shape(shape)[0];
-        let was_enhance = self.settings.enhance;
-        let previous_size = self.settings.size;
         // The first frame's picture LoRA: as switched on in the sidebar, none, or the one picked
         // in the VIDEO pane.
-        let previous_loras = self.settings.loras.clone();
         match &self.settings.video_first_lora {
             FirstLora::Sidebar => {}
             FirstLora::None => self.settings.loras.clear(),
@@ -1693,6 +1750,10 @@ impl App {
             }
         }
         self.settings.enhance = false;
+        // The writer's opening prompt already has the person and the video's framing and pose.
+        // The Character panel's own portrait template would add a different view and pose.
+        self.settings.character.on = false;
+        self.settings.style = None;
         self.settings.size = Some((picture.w, picture.h));
         self.settings.family = Family::Krea2;
         self.save_settings();
@@ -1702,7 +1763,11 @@ impl App {
         self.idea = None;
         self.turn = (1, 1);
         self.order = None;
-        self.video_plan = Some(VideoPlan { what: plan.what, previous: plan.previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size, previous_loras } });
+        self.video_plan = Some(VideoPlan {
+            what: plan.what,
+            previous: plan.previous,
+            step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size, previous_loras, previous_character, previous_style },
+        });
         self.stage = Stage::Idle;
         self.generate();
     }
@@ -1778,6 +1843,7 @@ impl App {
             ui.add_space(6.0);
             let what = match &plan.step {
                 PlanStep::Planning { .. } => "writing the prompt…",
+                PlanStep::OpeningFrame { .. } => "describing the opening frame…",
                 PlanStep::FirstFrame { .. } => "drawing the first frame…",
             };
             ui.label(theme::muted(format!("For {}: {what}", plan.what)));
@@ -4029,9 +4095,11 @@ impl App {
                         }
                     }
                     if plan_frame {
-                        if let Some(VideoPlan { what: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size, previous_loras } }) = self.video_plan.take() {
+                        if let Some(VideoPlan { what: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size, previous_loras, previous_character, previous_style } }) = self.video_plan.take() {
                             self.settings.enhance = was_enhance;
                             self.settings.loras = previous_loras;
+                            self.settings.character.on = previous_character;
+                            self.settings.style = previous_style;
                             if let Some((w, h)) = previous_size {
                                 self.size = Size { w, h };
                                 self.settings.size = Some((w, h));
@@ -4104,18 +4172,21 @@ impl App {
                 }
                 News::Prompt(text, false) => self.prompt = text,
                 News::Prompt(text, true) => {
-                    if matches!(self.video_plan.as_ref().map(|p| &p.step), Some(PlanStep::Planning { .. })) {
-                        // The prompt of a video planned for a LoRA: draw its first frame next.
-                        self.first_frame_for_plan(text);
-                    } else {
-                        self.stage = Stage::Idle;
-                        self.prompt = text;
-                        if self.prompt.is_empty() {
-                            self.undo_enhance();
-                        }
-                        self.enhanced = Some(self.prompt.clone());
-                        if self.then_generate {
-                            self.generate();
+                    match self.video_plan.as_ref().map(|p| &p.step) {
+                        // The video prompt is written: the writer describes the opening frame
+                        // from it next, then the picture model draws that frame.
+                        Some(PlanStep::Planning { .. }) => self.plan_opening_frame(text),
+                        Some(PlanStep::OpeningFrame { .. }) => self.first_frame_for_plan(text),
+                        _ => {
+                            self.stage = Stage::Idle;
+                            self.prompt = text;
+                            if self.prompt.is_empty() {
+                                self.undo_enhance();
+                            }
+                            self.enhanced = Some(self.prompt.clone());
+                            if self.then_generate {
+                                self.generate();
+                            }
                         }
                     }
                 }
@@ -4127,9 +4198,17 @@ impl App {
                     // picture model, if the first frame was being drawn.
                     if let Some(plan) = self.video_plan.take() {
                         self.prompt = plan.previous;
-                        if let PlanStep::FirstFrame { was_enhance, previous_size, previous_loras, .. } = plan.step {
+                        let restore = match plan.step {
+                            PlanStep::FirstFrame { was_enhance, previous_size, previous_loras, previous_character, previous_style, .. } => {
+                                Some((was_enhance, previous_size, previous_loras, previous_character, previous_style))
+                            }
+                            _ => None,
+                        };
+                        if let Some((was_enhance, previous_size, previous_loras, previous_character, previous_style)) = restore {
                             self.settings.enhance = was_enhance;
                             self.settings.loras = previous_loras;
+                            self.settings.character.on = previous_character;
+                            self.settings.style = previous_style;
                             if let Some((w, h)) = previous_size {
                                 self.size = Size { w, h };
                                 self.settings.size = Some((w, h));
