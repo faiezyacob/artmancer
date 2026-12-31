@@ -66,7 +66,9 @@ fn remote(&(part, path, size, sha256): &(Part, &str, u64, &str)) -> RemoteFile {
         // The page of the INT8 ConvRot transformer has it at the root, but ComfyUI keeps the
         // upscaler among its diffusion models, and so do we.
         Part::Kandinsky => Some(format!("diffusion_models/{path}")),
-        _ => None,
+        // Some repos (Z-Image) keep everything under `split_files/`; in the models folder they
+        // belong in the usual vae, text_encoders and diffusion_models folders.
+        _ => path.strip_prefix("split_files/").map(String::from),
     };
     RemoteFile {
         path: path.into(),
@@ -453,6 +455,19 @@ mod tests {
         // At the root on its page, as ComfyUI's guide says, but inside diffusion_models in the models folder.
         assert_eq!(remote.path, "Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors");
         assert_eq!(remote.place(), "diffusion_models/Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors");
+    }
+
+    #[test]
+    fn z_image_files_leave_out_the_split_files_folder() {
+        let files: Vec<_> = SETS.iter().flat_map(|s| s.files.iter()).filter(|f| matches!(f.0, Part::ZImage | Part::ZImageText | Part::ZImageDecoder)).map(remote).collect();
+        assert!(!files.is_empty());
+        for f in &files {
+            assert!(f.path.starts_with("split_files/"), "{}", f.path);
+            assert!(!f.place().starts_with("split_files/"), "{}", f.place());
+        }
+        assert!(files.iter().any(|f| f.place() == "vae/ae.safetensors"));
+        assert!(files.iter().any(|f| f.place() == "diffusion_models/z_image_turbo_int8_convrot.safetensors"));
+        assert!(files.iter().any(|f| f.place() == "text_encoders/qwen_3_4b_fp8_mixed.safetensors"));
     }
 
     /// From the real pages: the smallest file whole, and the start of all others.
