@@ -416,6 +416,9 @@ impl Engine {
         }
 
         // 5. sample on one base schedule: video shifted by 12, audio by 3
+        // Tell the window that the first step has begun, so loading the model or LoRA does not
+        // stay on screen while the first (long) step runs.
+        tell(Phase::Step { done: 0, of: steps });
         let mut stopped_early = false;
         let sigmas = schedule(steps);
         for k in 0..steps {
