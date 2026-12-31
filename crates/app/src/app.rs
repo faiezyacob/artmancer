@@ -1328,6 +1328,17 @@ impl App {
     fn generate_video(&mut self) {
         self.notice = None;
         self.stopping = false;
+        // With the prompt box empty, Generate makes the idea shown in the VIDEO pane (the same
+        // as Make this idea): the panel's prompt, first frame and LoRA. A video never runs on
+        // an empty prompt: MiniMax H3 would invent anything it likes.
+        if self.prompt.trim().is_empty() {
+            if !self.video_idea.empty() {
+                let idea = self.video_idea.clone();
+                return self.make_video(&idea);
+            }
+            self.notice = Some("Write what the video should show first: MiniMax H3 makes a random clip from an empty prompt.".into());
+            return;
+        }
         if self.active_backend_kind() != BackendKind::Cuda {
             self.notice = Some(
                 self.backend_status
@@ -1729,7 +1740,7 @@ impl App {
 
     /// The video pane on the right: rolls a random NSFW video idea and makes it. Each part of
     /// the idea can be rolled again or picked from its list; the LoRA is matched to the action
-    /// or picked by hand. The Generate button works as it always did.
+    /// or picked by hand. With the prompt box empty, the Generate button makes the idea shown.
     fn video_panel(&mut self, ui: &mut egui::Ui) {
         if self.video_idea.empty() {
             self.roll_video_idea();
@@ -1748,7 +1759,7 @@ impl App {
 
         ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2, the picture LoRA you pick and your Character, then makes the video with your video model and LoRA. The Generate button stays as it is."));
+        ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2, the picture LoRA you pick and your Character, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
         ui.add_space(8.0);
         let big = ui.add_enabled(idle, egui::Button::new(RichText::new("Make random video").color(theme::INK)).fill(theme::YELLOW).min_size(Vec2::new(ui.available_width(), 38.0)));
         if big.on_hover_text("Rolls a new idea and makes it: the prompt, the first frame, then the video").clicked() {
@@ -4888,7 +4899,7 @@ impl App {
         let caps = self.capabilities();
         let can_stop = working && caps.cancel && !self.stopping;
         let studio = self.settings.studio;
-        let ready = if working { can_stop } else if studio { !self.studio.is_empty() } else { self.has_words() };
+        let ready = if working { can_stop } else if studio { !self.studio.is_empty() } else { self.has_words() || (self.video() && !self.video_idea.empty()) };
         let count = if studio { 1 } else { self.to_make() };
         let label = match count {
             _ if working && self.stopping => "STOPPING".to_string(),
