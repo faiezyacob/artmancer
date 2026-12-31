@@ -255,7 +255,8 @@ pub fn quick(file: &Path) -> Option<usize> {
 /// pictures run on Ref2VA, which has its own turbo LoRAs; a FL2VA one does not suit it.
 pub fn h3_fl2va_turbo(file: &Path) -> bool {
     let name = name(file).to_lowercase();
-    quick(file).is_some() && name.contains("fl2va") && !name.contains("ref2va") && !name.contains("ref2v") && !name.contains("hybrid")
+    // Some are named "fl2v" rather than "fl2va" (PinkCherry's turbo, for one).
+    quick(file).is_some() && name.contains("fl2v") && !name.contains("ref2v") && !name.contains("hybrid")
 }
 
 /// Whether this H3 LoRA says, in its own notes or its name, that it was made for the Ref2VA
@@ -568,6 +569,10 @@ mod tests {
         // A turbo made for Ref2VA is not FL2VA-only, and still needs few steps.
         let ref_turbo = "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors";
         assert!(!h3_fl2va_turbo(Path::new(ref_turbo)));
+        // PinkCherry's FL2V turbo is named "fl2v", and still FL2VA-only, at 8 steps.
+        let pink_turbo = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
+        assert!(h3_fl2va_turbo(Path::new(pink_turbo)));
+        assert_eq!(h3(&[model, pink_turbo]), (8, 1.0));
         assert_eq!(h3(&["minimax_h3_ref2va_pruned_int8_convrot.safetensors", ref_turbo]), (8, 1.0));
         assert!(!h3_fl2va_turbo(Path::new("h3_Better_NSFW_Motion_V1.safetensors")));
     }
