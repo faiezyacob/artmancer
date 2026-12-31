@@ -441,6 +441,9 @@ pub struct App {
     video_plan: Option<VideoPlan>,
     /// The VIDEO pane's random idea: action, place, camera and look.
     video_idea: VideoIdea,
+    /// Stop was pressed and the work has not wound down yet: shown at once, so the button
+    /// never looks dead while a long step or a model file is still finishing.
+    stopping: bool,
 }
 
 impl App {
@@ -546,6 +549,7 @@ impl App {
             clips: None,
             video_plan: None,
             video_idea: VideoIdea { action: String::new(), place: String::new(), shot: String::new(), look: String::new() },
+            stopping: false,
         };
         app.worker.respect(app.settings.respects(), app.settings.respect_apps.clone());
         app.look();
@@ -1321,6 +1325,7 @@ impl App {
     /// Makes a video with MiniMax H3 instead of a picture.
     fn generate_video(&mut self) {
         self.notice = None;
+        self.stopping = false;
         if self.active_backend_kind() != BackendKind::Cuda {
             self.notice = Some(
                 self.backend_status
@@ -1552,6 +1557,7 @@ impl App {
     /// video with the video LoRAs. The Generate button is not changed.
     fn make_video(&mut self, idea: &VideoIdea) {
         self.notice = None;
+        self.stopping = false;
         if !matches!(self.stage, Stage::Idle) {
             self.notice = Some("Wait until the current one is finished.".into());
             return;
@@ -1641,6 +1647,7 @@ impl App {
     /// The writer has finished the planned prompt: draw the first frame with Krea 2, the
     /// Character panel and the Karina LoRA, in the video's shape.
     fn first_frame_for_plan(&mut self, written: String) {
+        self.stopping = false;
         let Some(plan) = self.video_plan.take() else { return };
         let PlanStep::Planning { fallback } = plan.step.clone() else {
             self.video_plan = Some(plan);
@@ -2872,6 +2879,7 @@ impl App {
             return self.generate_video();
         }
         self.notice = None;
+        self.stopping = false;
         if self.backend_status.active.is_none() {
             if let Some(err) = &self.backend_status.error {
                 self.notice = Some(err.clone());
@@ -3332,6 +3340,7 @@ impl App {
     /// Makes a full prompt out of a few words, and perhaps the picture after it.
     fn enhance(&mut self, then_generate: bool) {
         self.notice = None;
+        self.stopping = false;
         let Some(text_encoder) = self.writer().cloned() else {
             self.show_settings = true;
             return;
@@ -3945,16 +3954,26 @@ impl App {
                     if plan_frame {
                         if let Some(VideoPlan { what: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } }) = self.video_plan.take() {
                             self.settings.enhance = was_enhance;
-                            self.save_settings();
-                            match made_file {
-                                Some(file) => self.video_from_first_frame(ctx, video_prompt, file, previous_size),
-                                None => {
-                                    if let Some((w, h)) = previous_size {
-                                        self.size = Size { w, h };
-                                        self.settings.size = Some((w, h));
+                            if let Some((w, h)) = previous_size {
+                                self.size = Size { w, h };
+                                self.settings.size = Some((w, h));
+                            }
+                            // Stop was pressed just as the first frame finished: no video follows.
+                            if self.stopping {
+                                self.settings.family = Family::MiniMaxH3;
+                                self.save_settings();
+                                self.prompt = previous;
+                                self.notice = None;
+                            } else {
+                                self.save_settings();
+                                match made_file {
+                                    Some(file) => self.video_from_first_frame(ctx, video_prompt, file, previous_size),
+                                    None => {
+                                        self.settings.family = Family::MiniMaxH3;
+                                        self.save_settings();
+                                        self.prompt = previous;
+                                        self.notice = Some("The first frame could not be saved, so the video was not made.".into());
                                     }
-                                    self.prompt = previous;
-                                    self.notice = Some("The first frame could not be saved, so the video was not made.".into());
                                 }
                             }
                         }
@@ -4023,6 +4042,9 @@ impl App {
                     }
                 }
                 News::Stopped | News::Failed(_) => {
+                    if matches!(news, News::Stopped) {
+                        self.notice = None;
+                    }
                     // A planned video that was stopped or failed: put the prompt back, and the
                     // picture model, if the first frame was being drawn.
                     if let Some(plan) = self.video_plan.take() {
@@ -4071,6 +4093,9 @@ impl App {
                     self.loaded_model = name;
                 }
             }
+        }
+        if matches!(self.stage, Stage::Idle) {
+            self.stopping = false;
         }
     }
 
@@ -4793,11 +4818,12 @@ impl App {
     fn go_button(&mut self, ui: &mut egui::Ui, area: Rect) {
         let working = !matches!(self.stage, Stage::Idle);
         let caps = self.capabilities();
-        let can_stop = working && caps.cancel;
+        let can_stop = working && caps.cancel && !self.stopping;
         let studio = self.settings.studio;
         let ready = if working { can_stop } else if studio { !self.studio.is_empty() } else { self.has_words() };
         let count = if studio { 1 } else { self.to_make() };
         let label = match count {
+            _ if working && self.stopping => "STOPPING".to_string(),
             _ if working => "STOP".to_string(),
             _ if studio && self.studio.fresh => "GENERATE".into(),
             _ if studio => "BLEND".into(),
@@ -4812,6 +4838,7 @@ impl App {
         p.rect_filled(area, 0.0, fill);
         // The longer word is smaller and higher, so that both have stripes below them.
         let (size, up) = match count {
+            _ if working && self.stopping => (18.0, 0.0),
             _ if working => (25.0, 0.0),
             _ if studio => (25.0, 30.0),
             1 => (22.0, 14.0),
@@ -4833,7 +4860,7 @@ impl App {
             p.rect_stroke(area, 0.0, Stroke::new(2.0, theme::TEXT), StrokeKind::Outside);
         }
         let hint = if working {
-            if can_stop { "Stop" } else { "Cancellation is not supported on this backend" }
+            if self.stopping { "Stopping…" } else if can_stop { "Stop" } else { "Cancellation is not supported on this backend" }
         } else {
             if studio { "Makes one image of your scene (Ctrl+Enter)" } else { "Generate (Ctrl+Enter)" }
         };
@@ -4842,6 +4869,9 @@ impl App {
             if working {
                 if can_stop {
                     self.worker.stop();
+                    self.stopping = true;
+                    self.notice = Some("Stopping…".into());
+                    ui.ctx().request_repaint();
                 }
             } else if studio {
                 self.blend();

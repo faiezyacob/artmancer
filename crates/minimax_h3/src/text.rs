@@ -42,32 +42,56 @@ pub struct Tokens {
 
 impl Text {
     pub fn load(file: &Path, tokenizer_json: &[u8], device: &Device) -> Result<Self> {
+        Self::load_with_stop(file, tokenizer_json, device, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    /// `load`, asking `stopped` between the layers of the 27 GB text encoder; `None` when it
+    /// says yes, so that reading it can be given up.
+    pub fn load_with_stop(file: &Path, tokenizer_json: &[u8], device: &Device, mut stopped: impl FnMut() -> bool) -> Result<Option<Self>> {
         let prompts = Prompts::from_bytes(tokenizer_json)?;
+        if stopped() {
+            return Ok(None);
+        }
         let mut w = Weights::open(&[file])?;
-        let encoder = TextEncoder::load(Config::qwen3_vl_32b(), &mut w, DType::BF16, device)?;
-        Ok(Self { encoder, prompts, file: file.to_path_buf(), device: device.clone() })
+        let Some(encoder) = TextEncoder::load_with_stop(Config::qwen3_vl_32b(), &mut w, DType::BF16, device, &mut stopped)? else { return Ok(None) };
+        Ok(Some(Self { encoder, prompts, file: file.to_path_buf(), device: device.clone() }))
     }
 
     /// Encodes a prompt, with the given pictures in order as `<Picture 1>`, `<Picture 2>`.
     /// T2V has none; I2V has the first frame, then the last frame when there is one.
     pub fn encode(&self, prompt: &str, pictures: &[H3Picture]) -> Result<Condition> {
+        self.encode_with_stop(prompt, pictures, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    /// `encode`, asking `stopped` before reading the eyes and before looking at each picture;
+    /// `None` when it says yes.
+    pub fn encode_with_stop(&self, prompt: &str, pictures: &[H3Picture], mut stopped: impl FnMut() -> bool) -> Result<Option<Condition>> {
         let sizes: Vec<(usize, usize)> = pictures.iter().map(|p| (p.width, p.height)).collect();
         let Tokens { ids, tags, starts } = tokenize(&self.prompts, prompt, &sizes)?;
+        if stopped() {
+            return Ok(None);
+        }
         // The vision blocks replace the <|image_pad|> tokens; collect what the eyes saw.
         let states = if starts.is_empty() {
             self.encoder.encode_seeing(&ids, &[])?
         } else {
             let mut w = Weights::open(&[&self.file])?;
-            let eyes = Eyes::load(vision::Config::qwen3_vl_8b(), &mut w, &self.device)?;
+            let Some(eyes) = Eyes::load_with_stop(vision::Config::qwen3_vl_8b(), &mut w, &self.device, &mut stopped)? else { return Ok(None) };
             let mut photos = Vec::with_capacity(pictures.len());
             for (pic, &at) in pictures.iter().zip(&starts) {
+                if stopped() {
+                    return Ok(None);
+                }
                 photos.push((eyes.look(&rgb_tensor(pic)?)?, at));
             }
             drop(eyes);
             self.device.synchronize()?;
+            if stopped() {
+                return Ok(None);
+            }
             self.encoder.encode_seeing(&ids, &photos)?
         };
-        Ok(Condition { states: states.squeeze(2)?, tags })
+        Ok(Some(Condition { states: states.squeeze(2)?, tags }))
     }
 }
 

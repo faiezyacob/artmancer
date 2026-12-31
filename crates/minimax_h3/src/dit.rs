@@ -832,6 +832,15 @@ fn cpu_noise(shape: &[usize], seed: u64) -> Result<Tensor> {
 impl Dit {
     /// One denoising step: the velocity of both latents at the given sigmas.
     pub fn forward(&self, input: &ForwardInput) -> Result<ForwardOutput> {
+        self.forward_until(input, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    /// `forward`, asking `stopped` before each block; `None` when it says yes, so that a long
+    /// step can be given up part way through instead of running to its end.
+    pub fn forward_until(&self, input: &ForwardInput, mut stopped: impl FnMut() -> bool) -> Result<Option<ForwardOutput>> {
+        if stopped() {
+            return Ok(None);
+        }
         let (_, _, latent_t, latent_h, latent_w) = input.video.dims5()?;
         let audio_t = input.audio.dim(3)?;
         let text_len = input.text.dim(1)?;
@@ -909,7 +918,9 @@ impl Dit {
         let h = Tensor::cat(&refs, 1)?;
 
         let rope = Rope::new(&layout.positions, &self.ends.inv_freq, &self.device)?;
-        let x = self.blocks.run(h, None, |block, x| block.forward(x, &time, &layout.segments, &rope))?;
+        let Some(x) = self.blocks.run_until(h, None, |block, x| block.forward(x, &time, &layout.segments, &rope), &mut stopped)? else {
+            return Ok(None);
+        };
 
         let m = self.ends.final_adaln.forward(&time)?;
         let (shift, scale) = (&m[0], &m[1]);
@@ -926,7 +937,7 @@ impl Dit {
         let audio_out = head(layout.audio_span, TIME_AUDIO, &self.ends.audio_out)?.squeeze(0)?;
         let audio = audio_out.reshape((2, audio_t, AUDIO_LATENTS))?.permute((2, 0, 1))?.unsqueeze(0)?;
 
-        Ok(ForwardOutput { video, audio })
+        Ok(Some(ForwardOutput { video, audio }))
     }
 }
 

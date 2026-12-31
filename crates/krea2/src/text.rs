@@ -319,15 +319,28 @@ pub struct Memory(Vec<(Tensor, Tensor)>);
 impl TextEncoder {
     /// Reads only the layers that a prompt needs.
     pub fn load(cfg: Config, w: &mut Weights, dtype: DType, device: &Device) -> Result<Self> {
+        Self::load_with_stop(cfg, w, dtype, device, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    /// `load`, asking `stopped` before each layer; `None` when it says yes, so that a long
+    /// read can be given up between layers.
+    pub fn load_with_stop(cfg: Config, w: &mut Weights, dtype: DType, device: &Device, mut stopped: impl FnMut() -> bool) -> Result<Option<Self>> {
         let count = cfg.select.iter().copied().max().unwrap_or(0);
         let time = Instant::now();
-        let new = Self::load_layers(cfg, w, count, dtype, device)?;
+        let Some(new) = Self::load_layers_with_stop(cfg, w, count, dtype, device, &mut stopped)? else { return Ok(None) };
         note(format!("the text encoder was loaded in {:.1} s", time.elapsed().as_secs_f32()));
-        Ok(new)
+        Ok(Some(new))
     }
 
     pub(crate) fn load_layers(cfg: Config, w: &mut Weights, count: usize, dtype: DType, device: &Device) -> Result<Self> {
+        Self::load_layers_with_stop(cfg, w, count, dtype, device, &mut || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    pub(crate) fn load_layers_with_stop(cfg: Config, w: &mut Weights, count: usize, dtype: DType, device: &Device, stopped: &mut dyn FnMut() -> bool) -> Result<Option<Self>> {
         let root = root(w)?;
+        if stopped() {
+            return Ok(None);
+        }
         // Stays on the CPU: a prompt needs a few hundred of its 151,936 rows.
         let embed = w.take(&format!("{root}.embed_tokens.weight"), dtype)?;
         if embed.dim(1)? != cfg.hidden {
@@ -336,6 +349,9 @@ impl TextEncoder {
         let squeeze = cfg.large() && !device.is_cpu();
         let mut layers = Vec::with_capacity(count);
         for i in 0..count {
+            if stopped() {
+                return Ok(None);
+            }
             let mut get = |name: &str, dtype| w.take(&format!("{root}.layers.{i}.{name}.weight"), dtype);
             let mut norm = |name: &str| Ok::<_, candle_core::Error>(Norm { scale: get(name, DType::F32)?, eps: cfg.eps });
             let norms = (norm("input_layernorm")?, norm("post_attention_layernorm")?, norm("self_attn.q_norm")?, norm("self_attn.k_norm")?);
@@ -360,7 +376,7 @@ impl TextEncoder {
             };
             layers.push(if cfg.stream { layer } else { layer.to_device(device)? });
         }
-        Ok(Self { cfg, embed, layers, device: device.clone() })
+        Ok(Some(Self { cfg, embed, layers, device: device.clone() }))
     }
 
     /// (1, tokens after the instructions, layers, width).

@@ -143,9 +143,17 @@ fn root(w: &Weights) -> Option<&'static str> {
 
 impl Eyes {
     pub fn load(cfg: Config, w: &mut Weights, device: &Device) -> Result<Self> {
+        Self::load_with_stop(cfg, w, device, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    /// `load`, asking `stopped` before each block; `None` when it says yes.
+    pub fn load_with_stop(cfg: Config, w: &mut Weights, device: &Device, mut stopped: impl FnMut() -> bool) -> Result<Option<Self>> {
         let Some(root) = root(w) else {
             candle_core::bail!("the text model cannot see images, because that part is missing from its file. Choose another one, or remove the image")
         };
+        if stopped() {
+            return Ok(None);
+        }
         let mut get = |name: String| w.take(&format!("{root}.{name}"), DType::F32)?.to_device(device);
         let weight = get("patch_embed.proj.weight".into())?;
         // It is made for video, and gets the same picture as two frames.
@@ -159,11 +167,17 @@ impl Eyes {
         let mut get = |name: String| w.take(&format!("{root}.{name}"), DType::F32)?.to_device(device);
         let mut blocks = Vec::with_capacity(count);
         for i in 0..count {
+            if stopped() {
+                return Ok(None);
+            }
             let mut part = |name: &str| Ok::<_, candle_core::Error>((get(format!("blocks.{i}.{name}.weight"))?, get(format!("blocks.{i}.{name}.bias"))?));
             let mut linear = |name: &str| part(name).map(|(w, b)| Linear::new(w, Some(b)));
             let (qkv, proj, up, down) = (linear("attn.qkv")?, linear("attn.proj")?, linear("mlp.linear_fc1")?, linear("mlp.linear_fc2")?);
             let mut norm = |name: &str| part(name).map(|(scale, shift)| LayerNorm { scale, shift });
             blocks.push(Block { norm1: norm("norm1")?, qkv, proj, norm2: norm("norm2")?, up, down });
+        }
+        if stopped() {
+            return Ok(None);
         }
         let mut merger = |name: String, joined_first| -> Result<Merger> {
             let mut part = |p: &str| Ok::<_, candle_core::Error>((get(format!("{name}.{p}.weight"))?, get(format!("{name}.{p}.bias"))?));
@@ -172,7 +186,7 @@ impl Eyes {
         };
         let deep = (0..cfg.deep.len()).map(|i| merger(format!("deepstack_merger_list.{i}"), true)).collect::<Result<_>>()?;
         let merger = merger("merger".into(), false)?;
-        Ok(Self { cfg, first, places, blocks, merger, deep, device: device.clone() })
+        Ok(Some(Self { cfg, first, places, blocks, merger, deep, device: device.clone() }))
     }
 
     /// `picture` is (3, height, width) from -1 to 1. Both sides are a multiple of

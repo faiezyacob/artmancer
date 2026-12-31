@@ -1751,6 +1751,10 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
             minimax_h3::pipeline::RefPicture { width: *w, height: *h, rgb }
         })
         .collect();
+    if stop.load(Ordering::Relaxed) {
+        time("stopped");
+        return Ok(News::Stopped);
+    }
     let needs_reload = !matches!(model, Some(Model::H3(h)) if h.files == files && h.audio_vae == audio_vae);
     if needs_reload {
         *model = None; // give its memory back before the next one comes in
@@ -1762,6 +1766,10 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
         *model = Some(Model::H3(Box::new(H3Video { engine, files: files.clone(), audio_vae: audio_vae.clone() })));
         tell(News::ModelLoaded(Some(models::name(&files.image_model))));
         time("video model ready");
+        if stop.load(Ordering::Relaxed) {
+            time("stopped");
+            return Ok(News::Stopped);
+        }
     }
     let Some(Model::H3(h3)) = model.as_mut() else { unreachable!("loaded above") };
     h3.engine.set_loras(&loras).map_err(BackendError::Candle)?;
@@ -1808,6 +1816,10 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
         time("stopped");
         return Ok(News::Stopped);
     };
+    if stop.load(Ordering::Relaxed) {
+        time("stopped");
+        return Ok(News::Stopped);
+    }
     time(&format!("video done, {} frames{}", clip.frames.len(), if clip.audio.is_some() { ", with sound" } else { "" }));
     let count = clip.frames.len();
     if count == 0 {

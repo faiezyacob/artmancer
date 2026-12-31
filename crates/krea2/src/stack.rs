@@ -133,8 +133,17 @@ impl<B: Block> Stack<B> {
     }
 
     /// Sends `x` through all blocks, or all but one.
-    pub fn run(&self, mut x: Tensor, skip: Option<usize>, forward: impl Fn(&B, &Tensor) -> Result<Tensor>) -> Result<Tensor> {
+    pub fn run(&self, x: Tensor, skip: Option<usize>, forward: impl Fn(&B, &Tensor) -> Result<Tensor>) -> Result<Tensor> {
+        self.run_until(x, skip, forward, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
+    }
+
+    /// `run`, asking `stopped` before each block; `None` when it says yes, so that a long step
+    /// can be given up part way through.
+    pub fn run_until(&self, mut x: Tensor, skip: Option<usize>, forward: impl Fn(&B, &Tensor) -> Result<Tensor>, mut stopped: impl FnMut() -> bool) -> Result<Option<Tensor>> {
         for (i, block) in self.all.iter().enumerate().filter(|(i, _)| Some(*i) != skip) {
+            if stopped() {
+                return Ok(None);
+            }
             x = match self.awake.get(i) {
                 Some(copy) => forward(copy, &x)?,
                 None => {
@@ -150,6 +159,6 @@ impl<B: Block> Stack<B> {
                 self.lowest.set(Some(self.lowest.get().map_or(free, |l| l.min(free))));
             }
         }
-        Ok(x)
+        Ok(Some(x))
     }
 }

@@ -262,14 +262,24 @@ impl Engine {
         &self,
         references: &[RefPicture],
         tell: &mut impl FnMut(Phase),
-    ) -> candle_core::Result<Vec<Tensor>> {
+        stopped: &mut impl FnMut() -> bool,
+    ) -> candle_core::Result<Option<Vec<Tensor>>> {
         if references.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
+        }
+        if stopped() {
+            return Ok(None);
         }
         tell(Phase::Loading("the reference pictures", 0.0));
         let encoder = VideoVaeEncoder::load(&self.vae, &self.device)?;
+        if stopped() {
+            return Ok(None);
+        }
         let mut latents = Vec::with_capacity(references.len());
         for r in references {
+            if stopped() {
+                return Ok(None);
+            }
             if r.width % 32 != 0 || r.height % 32 != 0 {
                 candle_core::bail!("a reference picture must have both sides a multiple of 32, not {} x {}", r.width, r.height)
             }
@@ -281,7 +291,10 @@ impl Engine {
         }
         drop(encoder);
         self.device.synchronize()?;
-        Ok(latents)
+        if stopped() {
+            return Ok(None);
+        }
+        Ok(Some(latents))
     }
 
     /// Encodes the text conditioning for each job, loading the 27 GB text encoder once. A job is
@@ -298,12 +311,19 @@ impl Engine {
         width: usize,
         height: usize,
         tell: &mut impl FnMut(Phase),
-    ) -> candle_core::Result<Vec<Condition>> {
+        stopped: &mut impl FnMut() -> bool,
+    ) -> candle_core::Result<Option<Vec<Condition>>> {
+        if stopped() {
+            return Ok(None);
+        }
         tell(Phase::Loading("the text encoder", 0.0));
-        let text = Text::load(&self.text_encoder, crate::TOKENIZER_JSON, &self.device)?;
+        let Some(text) = Text::load_with_stop(&self.text_encoder, crate::TOKENIZER_JSON, &self.device, &mut *stopped)? else { return Ok(None) };
         let prefix = identity_prefix(references);
         let mut out = Vec::with_capacity(jobs.len());
         for (prompt, has_first, has_last) in jobs {
+            if stopped() {
+                return Ok(None);
+            }
             let mut pictures: Vec<H3Picture> = Vec::new();
             if references.is_empty() {
                 for (shown, rgb) in [(has_first, first), (has_last, last)] {
@@ -320,11 +340,15 @@ impl Engine {
                     pictures.push(H3Picture { width: r.width, height: r.height, rgb: r.rgb });
                 }
             }
-            out.push(text.encode(&format!("{prefix}{prompt}"), &pictures)?);
+            let Some(condition) = text.encode_with_stop(&format!("{prefix}{prompt}"), &pictures, &mut *stopped)? else { return Ok(None) };
+            out.push(condition);
         }
         drop(text);
         self.device.synchronize()?;
-        Ok(out)
+        if stopped() {
+            return Ok(None);
+        }
+        Ok(Some(out))
     }
 
     /// Makes one clip. `stopped` is asked between steps; when it says yes, the clip is dropped and
@@ -343,12 +367,21 @@ impl Engine {
         if let Some(rgb) = req.last {
             keyframes.push((frames.saturating_sub(1), rgb));
         }
-        let reference_latents = self.encode_references(req.references, &mut tell)?;
+        if stopped() {
+            return Ok(None);
+        }
+        let Some(reference_latents) = self.encode_references(req.references, &mut tell, &mut stopped)? else { return Ok(None) };
         let jobs = [(req.prompt.to_string(), req.first.is_some(), req.last.is_some())];
-        let conditions = self.encode_texts(&jobs, req.references, req.first, req.last, req.width, req.height, &mut tell)?;
+        let Some(conditions) = self.encode_texts(&jobs, req.references, req.first, req.last, req.width, req.height, &mut tell, &mut stopped)? else { return Ok(None) };
+        if stopped() {
+            return Ok(None);
+        }
         let Some(made) = self.generate_clip(&conditions[0], req.width, req.height, req.frames, req.steps, req.seed, &keyframes, &reference_latents, None, &mut tell, &mut stopped)? else {
             return Ok(None);
         };
+        if stopped() {
+            return Ok(None);
+        }
         Ok(Some(made.clip))
     }
 
@@ -375,7 +408,10 @@ impl Engine {
             .ok_or_else(|| candle_core::Error::msg("the LongTake context is not a whole number of latent steps"))?;
         let audio_steps = longtake::audio_latent_frames(longtake::CONTEXT_FRAMES);
         // The identity references are encoded once and given to every clip.
-        let reference_latents = self.encode_references(req.references, &mut tell)?;
+        if stopped() {
+            return Ok(None);
+        }
+        let Some(reference_latents) = self.encode_references(req.references, &mut tell, &mut stopped)? else { return Ok(None) };
 
         // Each clip's keyframe pictures: the first frame on clip 0, the last frame on the last clip.
         let mut clip_keyframes: Vec<Vec<(usize, &[u8])>> = Vec::with_capacity(clips.len());
@@ -395,7 +431,7 @@ impl Engine {
         }
         // The text conditioning is read once for every clip that needs the same one.
         let (jobs, job_of_clip) = text_jobs(&clips, &blocks, req.first.is_some(), req.last.is_some(), !req.references.is_empty());
-        let conditions = self.encode_texts(&jobs, req.references, req.first, req.last, req.width, req.height, &mut tell)?;
+        let Some(conditions) = self.encode_texts(&jobs, req.references, req.first, req.last, req.width, req.height, &mut tell, &mut stopped)? else { return Ok(None) };
 
         let mut all_frames: Vec<Vec<u8>> = Vec::with_capacity(total_frames);
         let mut all_audio: Option<Vec<i16>> = self.audio_vae.as_ref().map(|_| Vec::new());
@@ -428,6 +464,9 @@ impl Engine {
                 return Ok(None);
             };
             let Generated { clip, video, audio } = made;
+            if stopped() {
+                return Ok(None);
+            }
 
             // Keep only the tail latent of this clip for the next one.
             let vt = video.dim(2)?;
@@ -462,6 +501,9 @@ impl Engine {
             prev_video = Some(vtail);
             prev_audio = Some(atail);
         }
+        if stopped() {
+            return Ok(None);
+        }
         if all_frames.len() != total_frames {
             candle_core::bail!("LongTake made {} frames, expected {total_frames}", all_frames.len())
         }
@@ -488,6 +530,9 @@ impl Engine {
         if !width.is_multiple_of(32) || !height.is_multiple_of(32) {
             candle_core::bail!("the sides must be multiples of 32, not {width} x {height}")
         }
+        if stopped() {
+            return Ok(None);
+        }
         let frames = clip_frames(frames_asked);
         let (latent_t, audio_t) = (latent_frames(frames), (frames as f64 / FPS as f64 * 40.0).round() as usize);
         let (lat_h, lat_w) = (height / 16, width / 16);
@@ -496,9 +541,15 @@ impl Engine {
         let mut keyframes: Vec<Tensor> = Vec::new();
         let keyframe_roles: Vec<usize> = keyframe_pictures.iter().map(|&(frame_index, _)| frame_index).collect();
         if !keyframe_roles.is_empty() {
+            if stopped() {
+                return Ok(None);
+            }
             tell(Phase::Loading("the keyframe encoder", 0.0));
             let encoder = VideoVaeEncoder::load(&self.vae, &self.device)?;
             for &(_, rgb) in keyframe_pictures {
+                if stopped() {
+                    return Ok(None);
+                }
                 if rgb.len() != width * height * 3 {
                     candle_core::bail!("a keyframe picture has {} bytes, expected {}", rgb.len(), width * height * 3)
                 }
@@ -507,10 +558,16 @@ impl Engine {
             }
             drop(encoder);
             self.device.synchronize()?;
+            if stopped() {
+                return Ok(None);
+            }
         }
 
         // 3. the DiT, loaded once and then kept in main memory
         if self.dit_model.is_none() {
+            if stopped() {
+                return Ok(None);
+            }
             tell(Phase::Loading("the model", 0.0));
             self.dit_model = Some(Dit::load(&[&self.dit], self.resident, &self.device, |p| {
                 tell(Phase::Loading("the model", p))
@@ -518,10 +575,16 @@ impl Engine {
             self.loras_applied = false;
         }
         if !self.loras_applied {
+            if stopped() {
+                return Ok(None);
+            }
             if !self.loras.is_empty() {
                 tell(Phase::Loading("the LoRA", 0.0));
             }
             self.apply_loras()?;
+        }
+        if stopped() {
+            return Ok(None);
         }
         let device = self.device.clone();
         let dit = self.dit_model.as_mut().expect("loaded above");
@@ -604,8 +667,9 @@ impl Engine {
             // `wake` brings the blocks that `adapt` added. If the card is full, half the blocks
             // stay on it and the step is tried again, as the picture models do.
             let out = loop {
-                match dit.wake().and_then(|()| dit.forward(&input)) {
-                    Ok(out) => break out,
+                match dit.wake().and_then(|()| dit.forward_until(&input, || stopped())) {
+                    Ok(Some(out)) => break Some(out),
+                    Ok(None) => break None,
                     Err(e) if krea2::pipeline::is_full(&e) && dit.blocks().resident() > 0 => {
                         let half = dit.blocks().resident() / 2;
                         krea2::laps::note(format!("the GPU was full with {} blocks: again with half", dit.blocks().resident()));
@@ -614,6 +678,11 @@ impl Engine {
                     }
                     Err(e) => return Err(e),
                 }
+            };
+            // Stop was pressed while this step was running: its blocks are left as they are.
+            let Some(out) = out else {
+                stopped_early = true;
+                break;
             };
             x_v = euler_step(&x_v, &out.video, sigma, sigma_next)?;
             x_a = euler_step(&x_a, &out.audio, sigma_a, sigma_a_next)?;
@@ -631,7 +700,7 @@ impl Engine {
             }
         }
         dit.sleep()?;
-        if stopped_early {
+        if stopped_early || stopped() {
             return Ok(None);
         }
 
@@ -641,15 +710,24 @@ impl Engine {
         let decoded = vae.decode(&x_v)?;
         drop(vae);
         self.device.synchronize()?;
+        if stopped() {
+            return Ok(None);
+        }
 
         // 7. the audio VAE turns the audio latent into stereo samples
         let audio = match &self.audio_vae {
             Some(file) => {
+                if stopped() {
+                    return Ok(None);
+                }
                 tell(Phase::Loading("the sound", 0.0));
                 let vae = AudioVae::load(file, &self.device)?;
                 let samples = vae.decode(&x_a)?;
                 drop(vae);
                 self.device.synchronize()?;
+                if stopped() {
+                    return Ok(None);
+                }
                 Some(samples)
             }
             None => None,
