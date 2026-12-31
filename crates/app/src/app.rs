@@ -176,6 +176,9 @@ struct Keyframe {
     file: PathBuf,
     /// A small copy, for the preview beside its choice.
     texture: egui::TextureHandle,
+    /// Added by the VIDEO pane itself (the opening frame as the identity reference), not picked
+    /// by the user. The next random video replaces it with its own opening frame.
+    auto: bool,
 }
 
 /// A video being made for one of the MiniMax H3 LoRAs, step by step: the prompt is planned,
@@ -1368,6 +1371,22 @@ impl App {
             self.notice = Some("Write what the video should show first: MiniMax H3 makes a random clip from an empty prompt.".into());
             return;
         }
+        // Pictures that were deleted from disk since they were chosen are taken off first, so
+        // the video is not started with a file that is no longer there.
+        self.h3_refs.retain(|k| k.file.exists());
+        let mut gone = false;
+        if self.h3_first.as_ref().is_some_and(|k| !k.file.exists()) {
+            self.h3_first = None;
+            gone = true;
+        }
+        if self.h3_last.as_ref().is_some_and(|k| !k.file.exists()) {
+            self.h3_last = None;
+            gone = true;
+        }
+        if gone {
+            self.notice = Some("The first or last frame picture was deleted from disk, so it was taken off. Choose another and try again.".into());
+            return;
+        }
         if self.active_backend_kind() != BackendKind::Cuda {
             self.notice = Some(
                 self.backend_status
@@ -1611,6 +1630,15 @@ impl App {
     fn make_video(&mut self, idea: &VideoIdea) {
         self.notice = None;
         self.stopping = false;
+        // Pictures deleted since they were chosen (in the gallery, or outside the app) are
+        // dropped before the plan starts, so an automatic identity picture is added afresh.
+        self.h3_refs.retain(|k| k.file.exists());
+        if self.h3_first.as_ref().is_some_and(|k| !k.file.exists()) {
+            self.h3_first = None;
+        }
+        if self.h3_last.as_ref().is_some_and(|k| !k.file.exists()) {
+            self.h3_last = None;
+        }
         if !matches!(self.stage, Stage::Idle) {
             self.notice = Some("Wait until the current one is finished.".into());
             return;
@@ -1822,9 +1850,13 @@ impl App {
             return;
         }
         // On Ref2VA the same picture is the identity reference when none was chosen: the first
-        // frame shows the person in the video's own scene.
-        if self.h3_uses_ref2va() && self.h3_refs.is_empty() {
-            self.add_identity_ref(ctx, file);
+        // frame shows the person in the video's own scene. An automatic one from an earlier
+        // clip, or one whose file has been deleted since, is replaced by this clip's own frame.
+        if self.h3_uses_ref2va() {
+            self.h3_refs.retain(|k| !k.auto && k.file.exists());
+            if self.h3_refs.is_empty() {
+                self.add_identity_ref(ctx, file.clone(), true);
+            }
         }
         // A turbo LoRA for the model the video runs on, when none is on: 8 steps instead of 20.
         self.ensure_video_turbo();
@@ -2140,7 +2172,7 @@ impl App {
         match gallery::open(&file) {
             Ok(img) => {
                 let texture = ctx.load_texture("keyframe", gallery::for_screen(img.thumbnail(256, 256).into_rgb8()), egui::TextureOptions::LINEAR);
-                let frame = Keyframe { file, texture };
+                let frame = Keyframe { file, texture, auto: false };
                 if first {
                     self.h3_first = Some(frame);
                 } else {
@@ -2205,7 +2237,7 @@ impl App {
 
     /// Uses a picture as one of the identity references of the next video. False and a notice if
     /// it can't be read or there are three already.
-    fn add_identity_ref(&mut self, ctx: &egui::Context, file: PathBuf) -> bool {
+    fn add_identity_ref(&mut self, ctx: &egui::Context, file: PathBuf, auto: bool) -> bool {
         if self.h3_refs.len() >= 3 {
             self.notice = Some("Three identity pictures are enough: the person, a face close-up, a character sheet.".into());
             return false;
@@ -2213,7 +2245,7 @@ impl App {
         match gallery::open(&file) {
             Ok(img) => {
                 let texture = ctx.load_texture("identity picture", gallery::for_screen(img.thumbnail(256, 256).into_rgb8()), egui::TextureOptions::LINEAR);
-                self.h3_refs.push(Keyframe { file, texture });
+                self.h3_refs.push(Keyframe { file, texture, auto });
                 self.notice = None;
                 true
             }
@@ -2271,7 +2303,7 @@ impl App {
         if load {
             let dialog = rfd::FileDialog::new().set_title("Identity picture").add_filter("Image", &["png", "jpg", "jpeg", "webp"]);
             if let Some(f) = dialog.pick_file() {
-                self.add_identity_ref(&ctx, f);
+                self.add_identity_ref(&ctx, f, false);
             }
         }
         if from_generated {
@@ -2363,7 +2395,7 @@ impl App {
                 }
                 Pick::Reference => self.add_references(ctx, vec![file]),
                 Pick::Identity => {
-                    self.add_identity_ref(ctx, file);
+                    self.add_identity_ref(ctx, file, false);
                 }
             }
             self.generated_pick = None;

@@ -1644,7 +1644,7 @@ fn keep_reading(q: &QwenImage21, mut album: Album, pictures: &[ToEdit], file: &P
 
 /// A picture for a video to start or end on, cropped to the clip's shape and resized to its size.
 fn video_keyframe(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, BackendError> {
-    let rgb = crate::gallery::open(path).map_err(BackendError::msg)?.to_rgb8();
+    let rgb = crate::gallery::open(path).map_err(|e| BackendError::msg(format!("the frame picture {} cannot be read: {e}", path.display())))?.to_rgb8();
     let (w, h) = rgb.dimensions();
     let target = width as f32 / height as f32;
     let (cw, ch) = if w as f32 / h as f32 > target {
@@ -1661,7 +1661,7 @@ fn video_keyframe(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, B
 /// A picture for Ref2VA's identity references, at its reference canvas: scaled down (never up)
 /// keeping its shape to the clip's pixel area, both sides multiples of 32 as H3 needs them.
 fn video_reference(path: &Path, width: usize, height: usize) -> Result<(usize, usize, Vec<u8>), BackendError> {
-    let rgb = crate::gallery::open(path).map_err(BackendError::msg)?.to_rgb8();
+    let rgb = crate::gallery::open(path).map_err(|e| BackendError::msg(format!("the identity picture {} cannot be read: {e}", path.display())))?.to_rgb8();
     let (w, h) = rgb.dimensions();
     let area = |a: f64, b: f64| (a * b).sqrt();
     let scale = (area(width as f64, height as f64) / area(w as f64, h as f64)).min(1.0);
