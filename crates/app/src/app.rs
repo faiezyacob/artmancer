@@ -107,10 +107,11 @@ const TOP: f32 = 64.0;
 const PROMPT_HEIGHT: f32 = 224.0;
 /// The tabs that pull out the styles and the character.
 const TAB: f32 = 28.0;
-const TABS: [(Drawer, &str, f32, egui::Key, &str); 3] = [
+const TABS: [(Drawer, &str, f32, egui::Key, &str); 4] = [
     (Drawer::Styles, "STYLES", 116.0, egui::Key::L, "Looks to pick by an example (Ctrl+L)"),
     (Drawer::Character, "CHARACTER", 156.0, egui::Key::K, "Describe a person with lists and dice (Ctrl+K)"),
     (Drawer::RefMods, "REFMODS", 136.0, egui::Key::R, "Your characters and styles, each from a few pictures (Ctrl+R)"),
+    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a video for a LoRA: plans the prompt, draws the first frame with your Character and the Karina LoRA, then makes the video (Ctrl+M)"),
 ];
 const DELETE: &str = "Delete: moves it to the Recycle Bin";
 const CLOSE_PREVIEW: &str = "Close the preview (Esc)";
@@ -134,6 +135,9 @@ enum Drawer {
     Styles,
     Character,
     RefMods,
+    /// For MiniMax H3 only: pick a video LoRA and the app plans the prompt, draws the first
+    /// frame with the Character and the Karina LoRA, then makes the video.
+    Video,
 }
 
 /// What a loaded picture is for.
@@ -172,6 +176,31 @@ struct Keyframe {
     file: PathBuf,
     /// A small copy, for the preview beside its choice.
     texture: egui::TextureHandle,
+}
+
+/// A video being made for one of the MiniMax H3 LoRAs, step by step: the prompt is planned,
+/// the first frame is drawn by the picture model with the Character and the Karina LoRA, then
+/// the video itself is made with the LoRA. The normal Generate button is not part of this.
+#[derive(Clone)]
+struct VideoPlan {
+    /// The video LoRA whose name gives the action the prompt is planned for.
+    lora: PathBuf,
+    /// The prompt in the box before the plan started, put back if it is stopped or fails.
+    previous: String,
+    step: PlanStep,
+}
+
+#[derive(Clone)]
+enum PlanStep {
+    /// The writer is planning the video prompt; this is used if it writes nothing.
+    Planning { fallback: String },
+    /// The prompt is planned and the first frame is being drawn by the picture model.
+    FirstFrame {
+        video_prompt: String,
+        was_enhance: bool,
+        /// The picture size the user had, put back once the first frame is made.
+        previous_size: Option<(u32, u32)>,
+    },
 }
 
 /// Pixels that an edited picture starts with, as in Qwen's own script.
@@ -370,6 +399,8 @@ pub struct App {
     video_sized: bool,
     /// LongTake: the clip being made, from 1, and how many the video has; `None` for other work.
     clips: Option<(usize, usize)>,
+    /// A video being made for a chosen H3 LoRA: plan, first frame, then the video.
+    video_plan: Option<VideoPlan>,
 }
 
 impl App {
@@ -473,6 +504,7 @@ impl App {
             generated_pick: None,
             video_sized: false,
             clips: None,
+            video_plan: None,
         };
         app.worker.respect(app.settings.respects(), app.settings.respect_apps.clone());
         app.look();
@@ -1380,6 +1412,266 @@ impl App {
             upscale,
         });
         self.worker.start_job(Job::Video(order));
+    }
+
+    /// The LoRA in use for pictures that shows aespa Karina, if there is one.
+    fn karina_lora(&self) -> Option<PathBuf> {
+        let karina = |p: &PathBuf| {
+            let n = models::name(p).to_lowercase();
+            n.contains("karina") || n.contains("aespa")
+        };
+        self.settings.loras.iter().find(|(p, _)| karina(p)).map(|(p, _)| p.clone()).or_else(|| self.found.all(Part::Lora).iter().find(|p| karina(p)).cloned())
+    }
+
+    /// Makes a video for one of the MiniMax H3 LoRAs: plans the prompt from the LoRA, the
+    /// Character and the user's words, draws the first frame with Krea 2, the Character and the
+    /// Karina LoRA, then makes the video with the LoRA. The Generate button is not changed.
+    fn make_video_for(&mut self, _ctx: &egui::Context, lora: PathBuf) {
+        self.notice = None;
+        if !matches!(self.stage, Stage::Idle) {
+            self.notice = Some("Wait until the current one is finished.".into());
+            return;
+        }
+        if !self.video() {
+            return;
+        }
+        if !self.found.all(Part::H3Lora).iter().any(|p| *p == lora) {
+            self.notice = Some("That LoRA is not one of MiniMax H3's.".into());
+            return;
+        }
+        // The LoRA is on for the video, beside any others already on.
+        if !self.settings.h3_loras.iter().any(|(p, s)| *p == lora && *s > 0.0) {
+            match self.settings.h3_loras.iter_mut().find(|(p, _)| *p == lora) {
+                Some(entry) => entry.1 = 1.0,
+                None => self.settings.h3_loras.push((lora.clone(), 1.0)),
+            }
+            self.save_settings();
+        }
+        // The first frame is drawn by Krea 2 with the Character and the Karina LoRA.
+        if !Family::Krea2.parts().iter().all(|p| self.chosen(*p).is_some()) {
+            self.open_downloads();
+            self.notice = Some("Making the first frame needs the Krea 2 model files. Settings can download them.".into());
+            return;
+        }
+        if self.karina_lora().is_none() {
+            self.notice = Some("The aespa Karina LoRA isn't among your picture LoRAs (models/krea_lora). Put it there, then try again.".into());
+            return;
+        }
+        let Some(text_encoder) = self.writer().cloned() else {
+            self.notice = Some("Planning the prompt needs a model that writes, such as the Krea 2 text encoder.".into());
+            return;
+        };
+        // The writer's idea: the person of the Character panel, the user's own words, and what
+        // the LoRA is for.
+        let who = Character { on: self.has_person(), ..self.settings.character.clone() };
+        let person = who.words("", false, self.outfit(), true);
+        let idea = words::plain(&self.prompt);
+        let lora_name = models::name(&lora);
+        let concept = models::h3_concept(&lora);
+        let mut brief = String::new();
+        if !person.trim().is_empty() {
+            brief.push_str(&format!("The subject: {}. ", person.trim()));
+        }
+        if !idea.trim().is_empty() {
+            brief.push_str(&format!("The idea: {}. ", idea.trim()));
+        }
+        if let Some(c) = &concept {
+            brief.push_str(&format!("The video LoRA '{}' is for this: {}. ", lora_name, c));
+        }
+        if brief.trim().is_empty() {
+            brief = "A single continuous shot of the subject.".into();
+        }
+        let fallback = format!(
+            "One continuous live-action shot of {}{}.",
+            if person.trim().is_empty() { "the subject".to_string() } else { person.trim().to_string() },
+            concept.map_or(String::new(), |c| format!(", showing {}", c)),
+        );
+        self.video_plan = Some(VideoPlan { lora, previous: self.prompt.clone(), step: PlanStep::Planning { fallback } });
+        self.stage = Stage::Writing;
+        self.idea = None;
+        self.for_studio = false;
+        self.then_generate = false;
+        self.worker.start_job(Job::Enhance {
+            text_encoder,
+            task: Some(krea2::write::video_task(self.video_task_text(), self.settings.length.words())),
+            words: self.settings.length.words(),
+            idea: words::plain(&brief),
+            avoid: String::new(),
+            more: String::new(),
+            reference: None,
+            seed: new_seed().into(),
+        });
+    }
+
+    /// The writer has finished the planned prompt: draw the first frame with Krea 2, the
+    /// Character panel and the Karina LoRA, in the video's shape.
+    fn first_frame_for_plan(&mut self, written: String) {
+        let Some(plan) = self.video_plan.take() else { return };
+        let PlanStep::Planning { fallback } = plan.step.clone() else {
+            self.video_plan = Some(plan);
+            return;
+        };
+        let video_prompt = if written.trim().is_empty() { fallback } else { written };
+        let Some(karina) = self.karina_lora() else {
+            self.video_plan = None;
+            self.prompt = plan.previous;
+            self.stage = Stage::Idle;
+            self.notice = Some("The aespa Karina LoRA isn't among your picture LoRAs any more.".into());
+            return;
+        };
+        // The Karina LoRA on, with its trigger words: those saved, those in the file, or the usual one.
+        if !self.settings.loras.iter().any(|(p, s)| *p == karina && *s > 0.0) {
+            match self.settings.loras.iter_mut().find(|(p, _)| *p == karina) {
+                Some(entry) => entry.1 = 1.0,
+                None => self.settings.loras.push((karina.clone(), 1.0)),
+            }
+        }
+        if self.settings.lora_triggers.get(&karina).is_none_or(|t| t.trim().is_empty()) {
+            let trig = refmods::trigger_in(&karina).unwrap_or_else(|| "aespa_karina".into());
+            self.settings.lora_triggers.insert(karina.clone(), trig);
+        }
+        // The Character panel describes the person of the first frame.
+        self.settings.character.on = true;
+        // A picture in the shape of the video, about 1 MP: the first frame is cropped to the video's shape.
+        let video_size = self.settings.h3_size.filter(|&(w, h)| video::is_size(w, h)).map(|(w, h)| Size { w, h }).unwrap_or(Size { w: video::ZEN.0, h: video::ZEN.1 });
+        let want = video_size.w as f32 / video_size.h as f32;
+        let shape = sizes::SHAPES
+            .iter()
+            .min_by(|a, b| {
+                let d = |s: &&(&str, u32, u32)| ((s.1 as f32 / s.2 as f32) - want).abs();
+                d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied()
+            .unwrap_or(sizes::SHAPES[0]);
+        let picture = sizes::of_shape(shape)[0];
+        let was_enhance = self.settings.enhance;
+        let previous_size = self.settings.size;
+        self.settings.enhance = false;
+        self.settings.size = Some((picture.w, picture.h));
+        self.settings.family = Family::Krea2;
+        self.save_settings();
+        self.follow_files();
+        self.prompt = video_prompt.clone();
+        self.enhanced = None;
+        self.idea = None;
+        self.turn = (1, 1);
+        self.order = None;
+        self.video_plan = Some(VideoPlan { lora: plan.lora, previous: plan.previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } });
+        self.stage = Stage::Idle;
+        self.generate();
+    }
+
+    /// The first frame is made: back to MiniMax H3 with the planned prompt, the picture as the
+    /// first frame (and, on Ref2VA when no identity picture was given, as that too), then make
+    /// the video with the LoRA.
+    fn video_from_first_frame(&mut self, ctx: &egui::Context, video_prompt: String, file: PathBuf, previous_size: Option<(u32, u32)>) {
+        // The user's own picture size comes back for the next picture.
+        if let Some((w, h)) = previous_size {
+            self.size = Size { w, h };
+            self.settings.size = Some((w, h));
+        }
+        self.settings.family = Family::MiniMaxH3;
+        self.save_settings();
+        self.follow_files();
+        self.prompt = video_prompt.clone();
+        self.enhanced = Some(video_prompt);
+        self.idea = None;
+        self.turn = (1, 1);
+        self.order = None;
+        if !self.set_keyframe(ctx, true, file.clone()) {
+            return;
+        }
+        // On Ref2VA the same picture is the identity reference when none was chosen: the first
+        // frame shows the person in the video's own scene.
+        if self.h3_uses_ref2va() && self.h3_refs.is_empty() {
+            self.add_identity_ref(ctx, file);
+        }
+        self.generate();
+    }
+
+    /// The video pane on the right: pick one of the MiniMax H3 LoRAs and the app plans the
+    /// prompt, draws the first frame with Krea 2, the Character and the Karina LoRA, then makes
+    /// the video with the LoRA. The Generate button works as it always did.
+    fn video_panel(&mut self, ui: &mut egui::Ui) {
+        const GAP: f32 = 8.0;
+        let idle = matches!(self.stage, Stage::Idle);
+        let loras = self.found.all(Part::H3Lora).to_vec();
+        let mut chosen: Option<PathBuf> = None;
+        ui.label(RichText::new("VIDEO FOR A LORA").font(theme::black(20.0)));
+        ui.add_space(4.0);
+        ui.label(theme::muted("Pick a video LoRA: the app plans the prompt for it, draws the first frame with Krea 2, your Character and the aespa Karina LoRA, then makes the video with the LoRA. The Generate button stays as it is."));
+        ui.add_space(8.0);
+        let karina = self.karina_lora().map(|p| models::name(&p));
+        let mut character = self.settings.character.on;
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("Character:"));
+            if switch(ui, &mut character, idle, "Character", "Character").changed() {
+                self.settings.character.on = character;
+                self.save_settings();
+            }
+            ui.label(theme::muted(if self.settings.character.on { "in the first frame" } else { "off: only the prompt" }));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::muted("First frame:"));
+            ui.label(match &karina {
+                Some(k) => format!("Krea 2 with {k}"),
+                None => "Krea 2 (the aespa Karina LoRA is missing)".into(),
+            })
+            .on_hover_text("The picture LoRAs are in models/krea_lora; their trigger words go into the picture prompt.");
+        });
+        if let Some(plan) = &self.video_plan {
+            ui.add_space(6.0);
+            let what = match &plan.step {
+                PlanStep::Planning { .. } => "writing the prompt…",
+                PlanStep::FirstFrame { .. } => "drawing the first frame…",
+            };
+            ui.label(theme::muted(format!("For {}: {what}", models::name(&plan.lora))));
+        } else if !idle {
+            ui.add_space(6.0);
+            ui.label(theme::muted("Working…"));
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        if loras.is_empty() {
+            ui.add_space(8.0);
+            ui.label(theme::muted("No MiniMax H3 LoRAs yet. Put them in models/minimax_lora or models/h3/loras."));
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("video loras").auto_shrink(false).show(ui, |ui| {
+            for lora in &loras {
+                let active = self.settings.h3_loras.iter().any(|(p, s)| p == lora && *s > 0.0);
+                let trigger = self.settings.lora_triggers.get(lora).cloned().or_else(|| refmods::trigger_in(lora)).unwrap_or_default();
+                egui::Frame::new().fill(theme::RAISED).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let hint = format!("Plan the prompt, draw the first frame with Krea 2, the Character and the Karina LoRA, then make the video with {}.", models::name(lora));
+                            let r = ui.add_enabled(idle, egui::Button::new(RichText::new("Make video").color(theme::INK)).fill(theme::YELLOW));
+                            if r.on_hover_text(hint).clicked() {
+                                chosen = Some(lora.clone());
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(models::name(lora)).strong()).truncate());
+                                if active {
+                                    ui.label(theme::muted("on"));
+                                }
+                            });
+                        });
+                    });
+                    let concept = models::h3_concept(lora);
+                    let about = match (&concept, trigger.trim().is_empty()) {
+                        (Some(c), true) => format!("Shows: {c}"),
+                        (Some(c), false) => format!("Shows: {c} · trigger: {trigger}"),
+                        (None, true) => "Changes the look, the motion or the speed".into(),
+                        (None, false) => format!("Trigger: {trigger}"),
+                    };
+                    ui.label(theme::muted(about));
+                });
+                ui.add_space(GAP);
+            }
+        });
+        if let Some(lora) = chosen {
+            self.make_video_for(ui.ctx(), lora);
+        }
     }
 
     /// Uses a picture as the first or the last frame of the next clip. False and a notice if it can't be read.
@@ -3363,6 +3655,10 @@ impl App {
                 }
                 News::Upscaling(done) => self.stage = Stage::Upscaling(done),
                 News::Done { image, before, size, prompt, remark, file } => {
+                    // A first frame drawn for a planned video: the video follows it, and the
+                    // picture itself needs no "ready" notification.
+                    let plan_frame = matches!(self.video_plan.as_ref().map(|p| &p.step), Some(PlanStep::FirstFrame { .. }));
+                    let made_file = file.as_ref().ok().cloned();
                     self.gallery.back = Some(gallery::backdrop(ctx, &image));
                     self.gambit.made(ctx, &image);
                     let texture = ctx.load_texture("picture", image, egui::TextureOptions::LINEAR);
@@ -3402,7 +3698,26 @@ impl App {
                     if matches!(self.stage, Stage::Idle) {
                         self.batch.end();
                         self.end_game();
-                        self.notify_background(ctx, "Picture ready", "Your picture is ready in Artmancer.", false);
+                        if !plan_frame {
+                            self.notify_background(ctx, "Picture ready", "Your picture is ready in Artmancer.", false);
+                        }
+                    }
+                    if plan_frame {
+                        if let Some(VideoPlan { lora: _, previous, step: PlanStep::FirstFrame { video_prompt, was_enhance, previous_size } }) = self.video_plan.take() {
+                            self.settings.enhance = was_enhance;
+                            self.save_settings();
+                            match made_file {
+                                Some(file) => self.video_from_first_frame(ctx, video_prompt, file, previous_size),
+                                None => {
+                                    if let Some((w, h)) = previous_size {
+                                        self.size = Size { w, h };
+                                        self.settings.size = Some((w, h));
+                                    }
+                                    self.prompt = previous;
+                                    self.notice = Some("The first frame could not be saved, so the video was not made.".into());
+                                }
+                            }
+                        }
                     }
                 }
                 News::Video(made) => {
@@ -3452,17 +3767,38 @@ impl App {
                 }
                 News::Prompt(text, false) => self.prompt = text,
                 News::Prompt(text, true) => {
-                    self.stage = Stage::Idle;
-                    self.prompt = text;
-                    if self.prompt.is_empty() {
-                        self.undo_enhance();
-                    }
-                    self.enhanced = Some(self.prompt.clone());
-                    if self.then_generate {
-                        self.generate();
+                    if matches!(self.video_plan.as_ref().map(|p| &p.step), Some(PlanStep::Planning { .. })) {
+                        // The prompt of a video planned for a LoRA: draw its first frame next.
+                        self.first_frame_for_plan(text);
+                    } else {
+                        self.stage = Stage::Idle;
+                        self.prompt = text;
+                        if self.prompt.is_empty() {
+                            self.undo_enhance();
+                        }
+                        self.enhanced = Some(self.prompt.clone());
+                        if self.then_generate {
+                            self.generate();
+                        }
                     }
                 }
                 News::Stopped | News::Failed(_) => {
+                    // A planned video that was stopped or failed: put the prompt back, and the
+                    // picture model, if the first frame was being drawn.
+                    if let Some(plan) = self.video_plan.take() {
+                        self.prompt = plan.previous;
+                        if let PlanStep::FirstFrame { was_enhance, previous_size, .. } = plan.step {
+                            self.settings.enhance = was_enhance;
+                            if let Some((w, h)) = previous_size {
+                                self.size = Size { w, h };
+                                self.settings.size = Some((w, h));
+                            }
+                            if self.family() != Family::MiniMaxH3 {
+                                self.settings.family = Family::MiniMaxH3;
+                            }
+                            self.save_settings();
+                        }
+                    }
                     if std::mem::take(&mut self.for_studio) {
                         self.studio.own_words();
                     } else if matches!(self.stage, Stage::Writing) {
@@ -5677,10 +6013,15 @@ impl App {
         let words = stage.width() > 1000.0;
         let mut left = strip.left() + 12.0;
         for (drawer, name, _, key, what) in TABS {
+            // The video pane belongs to the main screen, not to Studio.
+            if drawer == Drawer::Video {
+                continue;
+            }
             let icon = match drawer {
                 Drawer::Styles => &icons::BRUSH,
                 Drawer::Character => &icons::HUMAN,
                 Drawer::RefMods => &icons::IMAGE,
+                Drawer::Video => &icons::PLAY,
             };
             let text = words.then(|| theme::heavy(ui.painter(), name, 13.0, theme::YELLOW));
             let area = Rect::from_min_size(Pos2::new(left, strip.top() + 8.0), Vec2::new(text.as_ref().map_or(40.0, |t| t.size().x + 50.0), 34.0));
@@ -5714,13 +6055,14 @@ impl App {
         ui.painter().rect_filled(seen, 0.0, theme::PANEL);
         let drawer = self.last_studio_drawer;
         let inside = panel.shrink2(Vec2::new(16.0, 12.0));
-        let name = ["studio styles", "studio character", "studio refmods"][drawer as usize];
+        let name = ["studio styles", "studio character", "studio refmods", "studio video"][drawer as usize];
         ui.scope_builder(UiBuilder::new().id_salt(name).max_rect(inside), |ui| {
             ui.shrink_clip_rect(seen);
             match drawer {
                 Drawer::Styles => self.beside(ui, 360.0, Self::studio_looks, Self::styles_panel),
                 Drawer::Character => self.beside(ui, 250.0, Self::studio_person, Self::character_panel),
                 Drawer::RefMods => self.studio_refmods(ui),
+                Drawer::Video => {}
             }
         });
     }
@@ -5810,8 +6152,9 @@ impl App {
     fn tabs(&mut self, ui: &mut egui::Ui, corner: Pos2) {
         let mut top = corner.y;
         for (drawer, name, height, key, what) in TABS {
-            // Faces and reference pictures do not hold steady in a video yet.
-            if self.video() && matches!(drawer, Drawer::Character | Drawer::RefMods) {
+            // Faces and reference pictures do not hold steady in a video yet; the video pane is
+            // only for video.
+            if (self.video() && matches!(drawer, Drawer::Character | Drawer::RefMods)) || (!self.video() && drawer == Drawer::Video) {
                 continue;
             }
             let area = Rect::from_min_size(Pos2::new(corner.x, top), Vec2::new(TAB, height));
@@ -7246,6 +7589,9 @@ impl eframe::App for App {
         if self.video() && matches!(self.drawer, Some(Drawer::Character | Drawer::RefMods)) {
             self.drawer = None;
         }
+        if !self.video() && self.drawer == Some(Drawer::Video) {
+            self.drawer = None;
+        }
         // Esc closes the picture or clip on the main screen, unless something in front of it takes Esc.
         let bare = matches!(self.stage, Stage::Idle)
             && (self.gallery.shown.is_some() || self.video.is_some())
@@ -7363,7 +7709,7 @@ impl eframe::App for App {
             }
         }
         self.go_button(ui, go);
-        if pulled > 0.0 && (self.last_drawer == Drawer::Styles || !self.video()) {
+        if pulled > 0.0 && (matches!(self.last_drawer, Drawer::Styles | Drawer::Video) || !self.video()) {
             let panel = Rect::from_min_size(Pos2::new(end, window.top() + TOP), Vec2::new(drawer, window.height() - TOP));
             let look = if self.is_glass(ui.ctx()) { theme::PANEL.gamma_multiply(0.86) } else { theme::PANEL };
             ui.painter().rect_filled(panel, 0.0, look);
@@ -7372,6 +7718,7 @@ impl eframe::App for App {
                 Drawer::Styles => "styles",
                 Drawer::Character => "character",
                 Drawer::RefMods => "refmods",
+                Drawer::Video => "video",
             };
             ui.scope_builder(part_of(name, inside), |ui| {
                 ui.shrink_clip_rect(panel);
@@ -7383,10 +7730,11 @@ impl eframe::App for App {
                         let acts = self.refmods.show(ui, self.settings.refmod.as_deref(), open);
                         self.refmod_acts(acts);
                     }
+                    Drawer::Video => self.video_panel(ui),
                 }
             });
         }
-        if pulled == 0.0 && self.video() && self.last_drawer != Drawer::Styles {
+        if pulled == 0.0 && self.video() && !matches!(self.last_drawer, Drawer::Styles | Drawer::Video) {
             self.last_drawer = Drawer::Styles;
         }
         if pulled == 0.0 || self.last_drawer != Drawer::Styles {

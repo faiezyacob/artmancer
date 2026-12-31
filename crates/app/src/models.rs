@@ -289,6 +289,34 @@ pub fn h3_ref2va_trained(file: &Path) -> bool {
     made
 }
 
+/// The action or thing a video LoRA is for, taken from its name, for planning a prompt (for
+/// example "Titty Drop" from "MM-H3 - Titty Drop v2"). `None` for LoRAs that change the look,
+/// the motion or the speed rather than what happens, and when nothing is left of the name.
+pub fn h3_concept(file: &Path) -> Option<String> {
+    let raw = name(file);
+    let lower = raw.to_lowercase();
+    // Words that say how it moves or looks, not what happens.
+    const MODIFIERS: [&str; 17] = [
+        "turbo", "distill", "dmd", "lcm", "lightning", "motion", "realism", "realistic", "slider", "physics", "jiggle", "bounce", "booster", "speed", "quality", "style", "step",
+    ];
+    if MODIFIERS.iter().any(|m| lower.contains(m)) {
+        return None;
+    }
+    let mut words: Vec<&str> = raw.split(|c: char| c == '_' || c == '-' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    // The model's name at the front says nothing about the action.
+    while words.first().is_some_and(|w| matches!(w.to_lowercase().as_str(), "mm" | "h3" | "mmh3" | "minimax" | "minimaxh3")) {
+        words.remove(0);
+    }
+    let version = |w: &str| {
+        let l = w.to_lowercase();
+        let rest = l.strip_prefix('v').unwrap_or(&l);
+        let dotted = !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+        dotted || matches!(l.as_str(), "final" | "fixed" | "comfy" | "model" | "fp16" | "bf16" | "lora" | "merged" | "pruned" | "unlocked" | "uncensored" | "nsfw" | "ema" | "edit")
+    };
+    let words: Vec<&str> = words.into_iter().filter(|w| !version(w)).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 /// Each kind, what to call it, and which file is meant.
 pub const KINDS: [(Part, &str, &str); 34] = [
     (Part::ImageModel, "Krea 2 model", "Krea 2 Turbo"),
@@ -542,6 +570,20 @@ mod tests {
         assert!(!h3_fl2va_turbo(Path::new(ref_turbo)));
         assert_eq!(h3(&["minimax_h3_ref2va_pruned_int8_convrot.safetensors", ref_turbo]), (8, 1.0));
         assert!(!h3_fl2va_turbo(Path::new("h3_Better_NSFW_Motion_V1.safetensors")));
+    }
+
+    #[test]
+    fn a_video_loras_name_gives_the_action_it_is_for() {
+        let concept = |name: &str| h3_concept(Path::new(name));
+        assert_eq!(concept("MM-H3 - Titty Drop v2.safetensors").as_deref(), Some("Titty Drop"));
+        assert_eq!(concept("MM-H3 - Pillow Humping v2.safetensors").as_deref(), Some("Pillow Humping"));
+        assert_eq!(concept("female_finger_masturbate_fp16.safetensors").as_deref(), Some("female finger masturbate"));
+        // LoRAs that change the look, the motion or the speed are not an action.
+        assert_eq!(concept("h3_Better_NSFW_Motion_V1.safetensors"), None);
+        assert_eq!(concept("PlagueKind-tiddies-realismslider.safetensors"), None);
+        assert_eq!(concept("h3-realism-people-t2v-i2v-r2v.safetensors"), None);
+        assert_eq!(concept("minimax_h3_fl2va_turbo_larryvrh_v4_rank4_pruned_model.safetensors"), None);
+        assert_eq!(concept("better_motion_h3_lora_v1_500.safetensors"), None);
     }
 
     #[test]
