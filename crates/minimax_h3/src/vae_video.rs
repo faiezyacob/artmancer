@@ -269,8 +269,26 @@ impl VideoVaeDecoder {
         stitch_tiles(&tiles, &y_overlaps, &x_overlaps)
     }
 
-    /// Chunked temporal decode: `[1, 24, T, H, W]` denormalised latent -> `[1, 3, frames, H*16, W*16]`.
-    fn decode_temporal(&self, z: &Tensor) -> Result<Tensor> {
+    /// One decoded chunk `[1, 3, F, H, W]` in model space -> RGB frames as bytes.
+    fn rgb_frames(&self, chunk: &Tensor, rgb_mean: &Tensor, rgb_std: &Tensor, per_frame: usize) -> Result<Vec<Vec<u8>>> {
+        let bytes = chunk
+            .broadcast_mul(rgb_std)?
+            .broadcast_add(rgb_mean)?
+            .clamp(0f64, 1f64)?
+            .affine(255.0, 0.5)?
+            .floor()?
+            .to_dtype(DType::U8)?
+            .permute((0, 2, 3, 4, 1))?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<u8>()?;
+        Ok(bytes.chunks_exact(per_frame).map(<[u8]>::to_vec).collect())
+    }
+
+    /// Chunked temporal decode: `[1, 24, T, H, W]` denormalised latent -> RGB frames in `[0, 1]`
+    /// as bytes. Each temporal chunk is turned into bytes as soon as it is decoded, so only one
+    /// chunk is held as f32 on the card at a time (all of them at once was several GB).
+    fn decode_temporal(&self, z: &Tensor, rgb_mean: &Tensor, rgb_std: &Tensor, per_frame: usize) -> Result<Vec<Vec<u8>>> {
         let z_len = z.dim(2)?;
         let num_tokens = z_len + TOKEN_DROP;
         let mut pad_tokens = (TOKENS_CHUNK - num_tokens % TOKENS_CHUNK) % TOKENS_CHUNK;
@@ -289,16 +307,16 @@ impl VideoVaeDecoder {
         };
         let padded_len = z.dim(2)?;
         let chunk_frames = TOKENS_CHUNK * RATIO_T; // 20
-        let mut pieces: Vec<Tensor> = Vec::new();
+        let mut frames: Vec<Vec<u8>> = Vec::new();
         let mut overlap: Option<Tensor> = None;
         for i in 0..num_chunks {
             let start = i * TOKENS_CHUNK;
             let end = (start + TOKENS_CHUNK + TOKEN_OVERLAP).min(padded_len);
             let clip = self.decode_clip(&z.narrow(2, start, end - start)?)?;
-            let frames = clip.dim(2)?;
+            let count = clip.dim(2)?;
             for j in 0..2 {
                 let frame_start = j * chunk_frames;
-                let frame_end = (frame_start + chunk_frames).min(frames);
+                let frame_end = (frame_start + chunk_frames).min(count);
                 if frame_end <= frame_start + FRAME_PRE_PADDING {
                     continue;
                 }
@@ -308,26 +326,24 @@ impl VideoVaeDecoder {
                         Some(prev) => blend(&prev, &chunk, FRAME_OVERLAP, 2)?,
                         None => chunk.contiguous()?,
                     };
-                    pieces.push(chunk);
+                    frames.extend(self.rgb_frames(&chunk, rgb_mean, rgb_std, per_frame)?);
                 } else {
                     overlap = Some(chunk.contiguous()?);
                 }
             }
         }
         if let Some(last) = overlap.take() {
-            pieces.push(last);
+            frames.extend(self.rgb_frames(&last, rgb_mean, rgb_std, per_frame)?);
         }
-        let dec = Tensor::cat(&pieces, 2)?;
         if pad_tokens > 0 {
             // Frames produced from repeated trailing latent frames were never requested.
             let intra_tail = CLIP_LENGTH % RATIO_T;
             let pad_frames: usize = (0..pad_tokens)
                 .map(|k| if intra_tail > 0 && (z_len + k) % TOKENS_CHUNK == 0 { intra_tail } else { RATIO_T })
                 .sum();
-            let keep = dec.dim(2)?.saturating_sub(pad_frames);
-            return dec.narrow(2, 0, keep)?.contiguous();
+            frames.truncate(frames.len().saturating_sub(pad_frames));
         }
-        Ok(dec)
+        Ok(frames)
     }
 
     /// `z`: `[1, 24, T, H, W]` normalised latents -> RGB frames in `[0, 1]` as bytes.
@@ -340,32 +356,17 @@ impl VideoVaeDecoder {
         let mean = self.mean.reshape((1, LATENT_CHANNELS, 1, 1, 1))?;
         let z = z.to_dtype(DType::F32)?.to_device(&self.device)?;
         let z = z.broadcast_mul(&std)?.broadcast_add(&mean)?;
-        let chunks = if t == 1 {
-            // A picture has no temporal extent: run a full chunk of copies, keep one real frame.
-            let clip = self.decode_clip(&z.repeat((1, 1, TOKENS_CHUNK, 1, 1))?)?;
-            vec![clip.narrow(2, FRAME_PRE_PADDING, 1)?]
-        } else {
-            vec![self.decode_temporal(&z)?]
-        };
         let (width, height) = (w * PATCH, h * PATCH);
         let rgb_mean = Tensor::new(&IMAGENET_MEAN, &self.device)?.reshape((1, OUT_CHANNELS, 1, 1, 1))?;
         let rgb_std = Tensor::new(&IMAGENET_STD, &self.device)?.reshape((1, OUT_CHANNELS, 1, 1, 1))?;
         let per_frame = width * height * 3;
-        let mut frames = Vec::with_capacity(Self::frames_for(t));
-        for chunk in chunks {
-            let bytes = chunk
-                .broadcast_mul(&rgb_std)?
-                .broadcast_add(&rgb_mean)?
-                .clamp(0f64, 1f64)?
-                .affine(255.0, 0.5)?
-                .floor()?
-                .to_dtype(DType::U8)?
-                .permute((0, 2, 3, 4, 1))?
-                .contiguous()?
-                .flatten_all()?
-                .to_vec1::<u8>()?;
-            frames.extend(bytes.chunks_exact(per_frame).map(<[u8]>::to_vec));
-        }
+        let mut frames = if t == 1 {
+            // A picture has no temporal extent: run a full chunk of copies, keep one real frame.
+            let clip = self.decode_clip(&z.repeat((1, 1, TOKENS_CHUNK, 1, 1))?)?;
+            self.rgb_frames(&clip.narrow(2, FRAME_PRE_PADDING, 1)?, &rgb_mean, &rgb_std, per_frame)?
+        } else {
+            self.decode_temporal(&z, &rgb_mean, &rgb_std, per_frame)?
+        };
         frames.truncate(Self::frames_for(t));
         Ok(DecodedVideo { width, height, frames })
     }
