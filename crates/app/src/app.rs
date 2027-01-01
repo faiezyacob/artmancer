@@ -1907,7 +1907,7 @@ impl App {
 
         ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls an adult idea, plans the prompt, draws the opening frame with Krea 2, the picture LoRA you pick and your Character, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
+        ui.label(theme::muted("Rolls an adult idea, plans the prompt with your Character as its subject (a fresh outfit each clip, fitted to the scene), draws the opening frame with Krea 2 and the picture LoRA you pick, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
         // Which video model this pane will run on, and why: FL2VA, or Ref2VA when identity
         // pictures or a Ref2VA-trained LoRA are on.
         let ref2va_now = self.h3_uses_ref2va();
@@ -2056,7 +2056,8 @@ impl App {
             if switch(ui, &mut character, idle, "Character", "Character").changed() {
                 character_changed = true;
             }
-            ui.label(theme::muted(if character { "in the first frame" } else { "off: only the prompt" }));
+            ui.label(theme::muted(if character { "subject of the video" } else { "off: the writer invents the subject" }))
+                .on_hover_text("The Character panel gives the video its subject: face, hair, age and body. Each clip rolls a new outfit for them and the writer fits it to the action and place. Edit them in the Character panel (Ctrl+K).");
         });
         let mut picture_loras: Vec<PathBuf> = self.found.all(Part::Lora).to_vec();
         for (p, _) in &self.settings.loras {
@@ -5311,6 +5312,9 @@ impl App {
                     if !self.zen() {
                         self.video_model_menu(ui);
                     }
+                    // The Character panel is the subject of the video too: who they are, and the
+                    // outfit rolled for each clip and fitted to the scene.
+                    self.character_line(ui);
                     self.video_lines(ui);
                 } else {
                     self.style_line(ui);
@@ -6732,10 +6736,23 @@ impl App {
 
     fn character_panel(&mut self, ui: &mut egui::Ui) {
         let target = self.studio.target().filter(|_| self.settings.studio);
-        let text = if self.settings.studio { self.words_for(target.as_ref()) } else { self.dressed(&self.prompt) };
+        let text = if self.settings.studio {
+            self.words_for(target.as_ref())
+        } else if self.video() {
+            // The video's prompt; the writer fits the character into it, not this panel.
+            words::plain(&self.prompt)
+        } else {
+            self.dressed(&self.prompt)
+        };
         let mut who = self.settings.character.clone();
         let open = !self.writing();
-        self.character.known = if self.settings.studio { target.as_ref().is_some_and(|t| t.cast.is_some()) } else { self.refmod_name().is_some() };
+        self.character.known = if self.settings.studio {
+            target.as_ref().is_some_and(|t| t.cast.is_some())
+        } else if self.video() {
+            false
+        } else {
+            self.refmod_name().is_some()
+        };
         self.character.whom = if self.settings.studio { target.as_ref().and_then(|t| t.whom) } else { self.whom() };
         if self.character.known {
             let masked = !self.settings.studio && self.family() == Family::Krea2 && self.refmod().is_some_and(|r| r.masked);
@@ -6763,9 +6780,9 @@ impl App {
     fn tabs(&mut self, ui: &mut egui::Ui, corner: Pos2) {
         let mut top = corner.y;
         for (drawer, name, height, key, what) in TABS {
-            // Faces and reference pictures do not hold steady in a video yet; the video pane is
-            // only for video.
-            if (self.video() && matches!(drawer, Drawer::Character | Drawer::RefMods)) || (!self.video() && drawer == Drawer::Video) {
+            // Reference pictures do not hold steady in a video yet; the video pane is only for
+            // video. The Character panel is open for video too: it is the subject of the clip.
+            if (self.video() && drawer == Drawer::RefMods) || (!self.video() && drawer == Drawer::Video) {
                 continue;
             }
             let area = Rect::from_min_size(Pos2::new(corner.x, top), Vec2::new(TAB, height));
@@ -8209,8 +8226,8 @@ impl eframe::App for App {
         self.listen(ui.ctx());
         self.video_drawn = false;
         self.popout_window(ui.ctx());
-        // Character and RefMods are hidden for video: close their panels if one was open.
-        if self.video() && matches!(self.drawer, Some(Drawer::Character | Drawer::RefMods)) {
+        // RefMods are hidden for video: close its panel if it was open.
+        if self.video() && self.drawer == Some(Drawer::RefMods) {
             self.drawer = None;
         }
         if !self.video() && self.drawer == Some(Drawer::Video) {
