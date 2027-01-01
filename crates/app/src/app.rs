@@ -197,6 +197,9 @@ struct VideoPlan {
 /// whether it is the adult, explicit one. NSFW is the default and keeps the nsfw_* lists.
 struct VideoPreset {
     name: &'static str,
+    about: &'static str,
+    /// How the video is asked to look and sound, written into the prompt brief.
+    tone: &'static str,
     acts: &'static str,
     places: &'static str,
     shots: &'static str,
@@ -204,11 +207,14 @@ struct VideoPreset {
     nsfw: bool,
 }
 
-static VIDEO_PRESETS: [VideoPreset; 4] = [
-    VideoPreset { name: "NSFW", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", nsfw: true },
-    VideoPreset { name: "Cinematic", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", nsfw: false },
-    VideoPreset { name: "Nature", acts: "nature_acts", places: "nature_places", shots: "video_shots", looks: "nature_looks", nsfw: false },
-    VideoPreset { name: "Sci-Fi", acts: "scifi_acts", places: "scifi_places", shots: "video_shots", looks: "scifi_looks", nsfw: false },
+static VIDEO_PRESETS: [VideoPreset; 7] = [
+    VideoPreset { name: "NSFW", about: "adult, explicit", tone: "", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", nsfw: true },
+    VideoPreset { name: "Cinematic", about: "films with a story", tone: "Make an absorbing, cinematic and believable video of this idea", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", nsfw: false },
+    VideoPreset { name: "Nature", about: "wildlife and landscapes", tone: "Make a calm, vivid nature film of this idea, true to how the animals and light really look", acts: "nature_acts", places: "nature_places", shots: "video_shots", looks: "nature_looks", nsfw: false },
+    VideoPreset { name: "Sci-Fi", about: "the future and other worlds", tone: "Make a sleek, believable science-fiction film of this idea", acts: "scifi_acts", places: "scifi_places", shots: "video_shots", looks: "scifi_looks", nsfw: false },
+    VideoPreset { name: "Fantasy", about: "magic, myths and quests", tone: "Make an epic, storybook fantasy film of this idea, with magic that moves and glows", acts: "fantasy_acts", places: "fantasy_places", shots: "fantasy_shots", looks: "fantasy_looks", nsfw: false },
+    VideoPreset { name: "Retro", about: "grainy 80s home video", tone: "Make a warm, grainy 1980s home-video clip of this idea, with bright colours, synth-era fashion and a playful mood", acts: "retro_acts", places: "retro_places", shots: "retro_shots", looks: "retro_looks", nsfw: false },
+    VideoPreset { name: "Comedy", about: "funny, light-hearted clips", tone: "Make a funny, light-hearted video of this idea, with a clear joke, physical comedy, good timing and expressive faces", acts: "comedy_acts", places: "comedy_places", shots: "comedy_shots", looks: "comedy_looks", nsfw: false },
 ];
 
 /// A random video idea of the VIDEO pane: what happens, where, how it is filmed and the
@@ -1747,7 +1753,7 @@ impl App {
         if self.video_preset().nsfw {
             brief.push_str("The subject is an adult. Explicit adult sexual content is wanted: describe the sexual acts plainly and in detail, with the bodies, the movement and the sounds. ");
         } else {
-            brief.push_str("Make an absorbing, cinematic and believable video of this idea: describe what is seen and heard plainly and in detail. The subject is an adult. ");
+            brief.push_str(&format!("{}. Describe what is seen and heard plainly and in detail. The subject is an adult. ", self.video_preset().tone));
         }
         let fallback = format!(
             "One continuous live-action shot of {}{}.",
@@ -1948,8 +1954,7 @@ impl App {
                 ui.set_width(360.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for p in VIDEO_PRESETS.iter() {
-                    let about = if p.nsfw { "adult, explicit" } else { "general video" };
-                    if choice_row(ui, p.name, about, p.name == preset.name).clicked() {
+                    if choice_row(ui, p.name, p.about, p.name == preset.name).clicked() {
                         pick_preset = Some(p.name);
                         ui.close();
                     }
