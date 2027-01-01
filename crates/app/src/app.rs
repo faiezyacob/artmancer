@@ -8350,7 +8350,8 @@ impl eframe::App for App {
             }
         }
         self.go_button(ui, go);
-        if pulled > 0.0 && (matches!(self.last_drawer, Drawer::Styles | Drawer::Video) || !self.video()) {
+        // In video mode the Character panel is drawn too: it is the subject of the video.
+        if pulled > 0.0 && (matches!(self.last_drawer, Drawer::Styles | Drawer::Character | Drawer::Video) || !self.video()) {
             let panel = Rect::from_min_size(Pos2::new(end, window.top() + TOP), Vec2::new(drawer, window.height() - TOP));
             let look = if self.is_glass(ui.ctx()) { theme::PANEL.gamma_multiply(0.86) } else { theme::PANEL };
             ui.painter().rect_filled(panel, 0.0, look);
@@ -8375,7 +8376,7 @@ impl eframe::App for App {
                 }
             });
         }
-        if pulled == 0.0 && self.video() && !matches!(self.last_drawer, Drawer::Styles | Drawer::Video) {
+        if pulled == 0.0 && self.video() && !matches!(self.last_drawer, Drawer::Styles | Drawer::Character | Drawer::Video) {
             self.last_drawer = Drawer::Styles;
         }
         if pulled == 0.0 || self.last_drawer != Drawer::Styles {
