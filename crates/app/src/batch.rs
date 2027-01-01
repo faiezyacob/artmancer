@@ -66,6 +66,12 @@ impl Batch {
         self.of > 1
     }
 
+    /// Back to watching the one that is being made, letting go of a finished one looked at.
+    pub fn watch(&mut self) {
+        self.held = None;
+        self.sure = false;
+    }
+
     /// The place in the gallery of the finished one to show while others are made.
     pub fn held(&self, gallery: &Gallery) -> Option<usize> {
         gallery.place_of(self.held.as_ref()?)

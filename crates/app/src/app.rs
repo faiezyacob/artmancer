@@ -115,6 +115,8 @@ const TABS: [(Drawer, &str, f32, egui::Key, &str); 4] = [
 ];
 const DELETE: &str = "Delete: moves it to the Recycle Bin";
 const CLOSE_PREVIEW: &str = "Close the preview (Esc)";
+/// On a finished image or clip looked at while another is being made.
+const BACK_TO_MAKING: &str = "Back to what is being made; it keeps going";
 const INFO: &str = "Info: the model, LoRAs, seed and everything else it was made with";
 /// The names in front of the choices.
 const NAMES: f32 = 112.0;
@@ -490,6 +492,9 @@ pub struct App {
     /// Stop was pressed and the work has not wound down yet: shown at once, so the button
     /// never looks dead while a long step or a model file is still finishing.
     stopping: bool,
+    /// While work is happening, a finished picture or clip that the user picked from the
+    /// gallery or the dots to look at instead of the live preview. The work goes on.
+    review: Option<PathBuf>,
 }
 
 impl App {
@@ -596,6 +601,7 @@ impl App {
             video_plan: None,
             video_idea: VideoIdea { action: String::new(), place: String::new(), shot: String::new(), look: String::new() },
             stopping: false,
+            review: None,
         };
         app.worker.respect(app.settings.respects(), app.settings.respect_apps.clone());
         app.look();
@@ -2704,12 +2710,70 @@ impl App {
             });
     }
 
-    /// Takes the picture or the clip off the main screen.
+    /// Takes the picture or the clip off the main screen. During a run this also lets go
+    /// of an earlier one that was being looked at, so the live progress comes back.
     fn close_preview(&mut self) {
         self.video = None;
         self.popout = None;
         self.gallery.shown = None;
         self.gallery.back = None;
+        self.review = None;
+        self.batch.watch();
+    }
+
+    /// Keeps the shown picture on the one being reviewed while work goes on, following it
+    /// when new pictures arrive, and lets go if it was deleted or the work is done.
+    fn sync_review(&mut self) {
+        if matches!(self.stage, Stage::Idle) {
+            self.review = None;
+            return;
+        }
+        let Some(file) = self.review.clone() else { return };
+        match self.gallery.place_of(&file) {
+            Some(i) if self.gallery.shown != Some(i) => self.gallery.show(i),
+            Some(_) => {}
+            None => self.review = None,
+        }
+    }
+
+    /// While a finished picture or clip is being looked at during a run, a button in its
+    /// top-left corner back to the work in progress, with the step or loading it is at.
+    fn review_back_button(&mut self, ui: &mut egui::Ui, area: Rect, popout: bool) -> bool {
+        if self.review.is_none() || !matches!(self.stage, Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_)) {
+            return false;
+        }
+        if !popout && (self.gallery.open || self.popout.is_some()) {
+            return false;
+        }
+        let shape = self.preview_shape();
+        let picture = fit(Vec2::new(shape.x.max(1.0), shape.y.max(1.0)), area);
+        let (small, large) = self.count();
+        let now = match (small.as_str(), large.as_str()) {
+            ("", _) => String::new(),
+            (s, "") => s.to_string(),
+            ("step", l) => format!("step {l}"),
+            (s, l) => format!("{s} {l}"),
+        };
+        let label = if now.is_empty() { "Back to the generation".to_string() } else { format!("Back · {now}") };
+        let font = FontId::proportional(14.5);
+        let sample = ui.painter().layout_no_wrap(label.clone(), font.clone(), theme::TEXT);
+        let size = Vec2::new(sample.size().x + 46.0, 32.0);
+        let rect = Rect::from_min_size(picture.left_top() + Vec2::new(10.0, 10.0), size);
+        let r = ui.interact(rect, ui.scope_id().with("back to the generation"), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, BACK_TO_MAKING));
+        let ink = if pointed(&r) { theme::TEXT } else { theme::YELLOW };
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, Color32::from_black_alpha(175));
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0, if pointed(&r) { theme::TEXT } else { theme::LINE }), StrokeKind::Inside);
+        theme::icon(p, &icons::LEFT, rect.left_center() + Vec2::new(20.0, 0.0), theme::ICON, ink);
+        let galley = p.layout_no_wrap(label, font, ink);
+        p.galley(Pos2::new(rect.left() + 38.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+        if r.on_hover_text(BACK_TO_MAKING).clicked() {
+            self.review = None;
+            self.batch.watch();
+            return true;
+        }
+        false
     }
 
     /// Opens the preview pane in a window of its own, sized to the picture's shape.
@@ -2729,7 +2793,7 @@ impl App {
                 return egui::Vec2::new(player.clip.width as f32, player.clip.height as f32);
             }
         }
-        if matches!(self.stage, Stage::Idle | Stage::Writing) {
+        if matches!(self.stage, Stage::Idle | Stage::Writing) || self.review.is_some() {
             if let Some(picture) = self.gallery.shown.and_then(|i| self.gallery.pictures.get(i)) {
                 if let Some(size) = picture.size {
                     return egui::Vec2::new(size.w as f32, size.h as f32);
@@ -2836,9 +2900,11 @@ impl App {
             }
             if !closed {
                 let media = Rect::from_min_max(full.min, Pos2::new(full.right(), (full.bottom() - PREVIEW_ROW).max(full.top())));
-                match self.stage {
-                    Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_) => self.working_area(ui, full),
-                    _ => match self.shown_video_state(&child) {
+                // A finished picture or clip being looked at: the one on the main screen
+                // when there is no job, or the one picked to review while work goes on.
+                let showing = matches!(self.stage, Stage::Idle | Stage::Writing) || self.review.is_some();
+                if showing {
+                    match self.shown_video_state(&child) {
                         VideoState::Active => self.video_area(ui, media, true),
                         VideoState::Loading => {
                             if let Some(i) = self.gallery.shown {
@@ -2846,11 +2912,14 @@ impl App {
                             }
                         }
                         VideoState::None => self.popout_picture(ui, media, true),
-                    },
+                    }
+                    self.review_back_button(ui, media, true);
+                } else {
+                    self.working_area(ui, full);
                 }
                 // The same square bullets as the main app, to change to another picture or clip.
                 let count = self.gallery.pictures.len();
-                if matches!(self.stage, Stage::Idle | Stage::Writing) && count > 1 && self.gallery.shown.is_some() {
+                if showing && count > 1 && self.gallery.shown.is_some() {
                     let middle = Pos2::new(full.right() - 24.0, full.center().y);
                     let many = 6.min(count) as f32;
                     ui.painter().rect_filled(Rect::from_center_size(middle, Vec2::new(18.0, many * 22.0 + 4.0)), 0.0, Color32::from_black_alpha(110));
@@ -7266,7 +7335,8 @@ impl App {
     /// Every picture, newest first. A click shows it large.
     fn gallery(&mut self, ui: &mut egui::Ui) {
         const GAP: f32 = 8.0;
-        let working = !matches!(self.stage, Stage::Idle);
+        // While work goes on, an earlier picture or clip can still be opened to look at.
+        let idle = matches!(self.stage, Stage::Idle);
         let count = self.gallery.pictures.len();
         ui.horizontal(|ui| {
             ui.label(RichText::new("GALLERY").font(theme::black(20.0)));
@@ -7297,7 +7367,7 @@ impl App {
                     for i in row * columns..((row + 1) * columns).min(count) {
                         self.gallery.want_small(i);
                         let p = &self.gallery.pictures[i];
-                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(side), if working { Sense::hover() } else { Sense::click() });
+                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
                         match p.small.as_ref().or(p.full.as_ref()) {
                             Some(t) => egui::Image::from_texture(t).paint_at(ui, rect),
                             None => {
@@ -7322,7 +7392,7 @@ impl App {
                             ui.painter().rect_stroke(rect, 0.0, Stroke::new(3.0, theme::YELLOW), StrokeKind::Inside);
                         }
                         // On top of the picture, only while the pointer is there.
-                        if !working && ui.rect_contains_pointer(rect) {
+                        if ui.rect_contains_pointer(rect) {
                             let words = !p.prompt.is_empty();
                             let wide = if words { 98.0 } else { 66.0 };
                             let corner = Rect::from_min_max(rect.max - Vec2::new(wide + 6.0, 40.0), rect.max - Vec2::splat(6.0));
@@ -7343,26 +7413,39 @@ impl App {
                         let r = if p.prompt.is_empty() { r } else { r.on_hover_text(&p.prompt) };
                         r.context_menu(|ui| {
                             ui.set_width(170.0);
-                            if use_prompt(ui, &p.prompt) {
-                                reuse = Some(i);
-                            }
-                            if self.card_of(i).is_some() && play_again(ui) {
-                                play = Some(i);
-                            }
-                            if ui.button("Add to the scene").on_hover_text("As a layer in Studio").clicked() {
-                                layer = p.file.clone();
+                            if idle {
+                                if use_prompt(ui, &p.prompt) {
+                                    reuse = Some(i);
+                                }
+                                if self.card_of(i).is_some() && play_again(ui) {
+                                    play = Some(i);
+                                }
+                                if ui.button("Add to the scene").on_hover_text("As a layer in Studio").clicked() {
+                                    layer = p.file.clone();
+                                }
                             }
                             if ui.button("Delete").on_hover_text(DELETE).clicked() {
                                 away = Some(i);
                             }
                         });
-                        if r.clicked() && !broken && self.settings.studio && p.file.is_some() {
-                            layer = p.file.clone();
-                        } else if r.clicked() && !broken {
-                            self.gallery.show(i);
-                            self.gallery.open = false;
-                            if !self.gallery.pictures[i].file.as_ref().is_some_and(|f| self.videos.contains_key(f)) {
-                                self.video = None;
+                        if r.clicked() && !broken {
+                            let file = p.file.clone();
+                            if self.settings.studio && file.is_some() {
+                                // In Studio a click adds a layer, as before, but not while work is running.
+                                if idle {
+                                    layer = file;
+                                }
+                            } else {
+                                self.gallery.show(i);
+                                self.gallery.open = false;
+                                if !idle {
+                                    // Keep looking at this one while the work goes on.
+                                    self.review = file;
+                                    self.batch.watch();
+                                }
+                                if !self.gallery.pictures[i].file.as_ref().is_some_and(|f| self.videos.contains_key(f)) {
+                                    self.video = None;
+                                }
                             }
                         }
                     }
@@ -7392,7 +7475,10 @@ impl App {
             area.max.y -= batch::HEIGHT;
         }
         area.max.y -= LINE;
-        let held = self.batch.held(&self.gallery).filter(|_| !matches!(self.stage, Stage::Idle));
+        // While work goes on, a finished picture or clip picked to look at takes the place of
+        // the live preview, unless the batch strip holds one of its own.
+        let showing = matches!(self.stage, Stage::Idle | Stage::Writing) || self.review.is_some();
+        let held = self.batch.held(&self.gallery).filter(|_| !showing);
         match (&self.stage, self.gallery.shown) {
             _ if self.gallery.open => self.gallery(ui),
             _ if self.popout.is_some() => {
@@ -7416,10 +7502,11 @@ impl App {
                 let row = Rect::from_min_size(rect.left_bottom() + Vec2::new(0.0, 10.0), Vec2::new(area.right() - rect.left(), 36.0));
                 ui.painter().with_clip_rect(row).text(row.left_center(), Align2::LEFT_CENTER, self.batch.about_held(), FontId::proportional(14.5), theme::TEXT);
             }
-            (Stage::Idle | Stage::Writing, _) if self.shown_video() => self.video_area(ui, area, false),
-            (Stage::Idle | Stage::Writing, None) => self.first_time(ui),
-            (Stage::Working(_) | Stage::Loading(..) | Stage::Upscaling(_), _) => self.working_area(ui, area),
-            (Stage::Idle | Stage::Writing, Some(i)) => {
+            _ if showing && self.shown_video() => self.video_area(ui, area, false),
+            _ if showing && self.gallery.shown.is_none() => self.first_time(ui),
+            _ if !showing => self.working_area(ui, area),
+            _ => {
+                let i = self.gallery.shown.expect("shown above");
                 match self.shown_video_state(ui.ctx()) {
                     VideoState::Active => {
                         self.video_area(ui, area, false);
@@ -7444,24 +7531,29 @@ impl App {
                 egui::Image::from_texture(texture).paint_at(ui, rect);
                 let whole = ui.interact(rect, ui.scope_id().with("picture"), Sense::click());
                 let mut view = whole.double_clicked();
+                // While another is being made, the earlier one can be looked at, saved or
+                // copied, but nothing that starts work is offered on it.
+                let busy = !matches!(self.stage, Stage::Idle | Stage::Writing);
                 whole.context_menu(|ui| {
                     ui.set_width(200.0);
                     save |= ui.button("Save as…").clicked();
                     copy |= ui.button("Copy").clicked();
-                    again |= ui.button("Try again").on_hover_text("The same prompt, a new image").clicked();
-                    play |= self.card_of(i).is_some() && play_again(ui);
-                    reuse |= use_prompt(ui, &picture.prompt);
-                    refer |= picture.file.is_some() && ui.button("Use as reference").on_hover_text(match self.with_picture() {
-                        With::Edit => "Changes this image as your next prompt says",
-                        With::Remix => "Starts the next image from this one",
-                        With::Describe => "Writes your next prompt from this image",
-                    }).clicked();
-                    if self.can_edit() && picture.file.is_some() {
-                        part |= ui.button("Change a part…").on_hover_text("Paint over what should change. The rest stays as it is.").clicked();
-                    }
-                    if self.edits() && self.references.len() < self.family().most_pictures() && picture.file.is_some() {
-                        let name = name_of(self.references.len() + 1);
-                        join |= ui.button(format!("Add as image {}", self.references.len() + 1)).on_hover_text(format!("Goes with the images that are edited, as {name}")).clicked();
+                    if !busy {
+                        again |= ui.button("Try again").on_hover_text("The same prompt, a new image").clicked();
+                        play |= self.card_of(i).is_some() && play_again(ui);
+                        reuse |= use_prompt(ui, &picture.prompt);
+                        refer |= picture.file.is_some() && ui.button("Use as reference").on_hover_text(match self.with_picture() {
+                            With::Edit => "Changes this image as your next prompt says",
+                            With::Remix => "Starts the next image from this one",
+                            With::Describe => "Writes your next prompt from this image",
+                        }).clicked();
+                        if self.can_edit() && picture.file.is_some() {
+                            part |= ui.button("Change a part…").on_hover_text("Paint over what should change. The rest stays as it is.").clicked();
+                        }
+                        if self.edits() && self.references.len() < self.family().most_pictures() && picture.file.is_some() {
+                            let name = name_of(self.references.len() + 1);
+                            join |= ui.button(format!("Add as image {}", self.references.len() + 1)).on_hover_text(format!("Goes with the images that are edited, as {name}")).clicked();
+                        }
                     }
                     if let Some(how) = how.filter(|_| picture.file.is_some()) {
                         if ui.button(format!("Upscale {}×", how.times)).on_hover_text("With the choices under Upscale in the sidebar").clicked() {
@@ -7470,6 +7562,7 @@ impl App {
                     }
                     away |= ui.button("Delete").on_hover_text(DELETE).clicked();
                 });
+                let close_hint = if busy { BACK_TO_MAKING } else { CLOSE_PREVIEW };
                 // A narrow picture has a wider line.
                 let width = rect.width().max(400.0).min(area.width());
                 // Not `clamp`: that ends the app when rounding puts the two edges the wrong way around.
@@ -7498,7 +7591,7 @@ impl App {
                         let mut others = |ui: &mut egui::Ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             away |= icon_button(ui, DELETE, &icons::TRASH).clicked();
-                            close |= icon_button(ui, CLOSE_PREVIEW, &icons::CLOSE).clicked();
+                            close |= icon_button(ui, close_hint, &icons::CLOSE).clicked();
                             if !picture.prompt.is_empty() {
                                 copy_button(ui, "Copy the prompt", &picture.prompt);
                             }
@@ -7521,7 +7614,7 @@ impl App {
                 {
                     view |= std::env::var("APP_DEMO").is_ok_and(|m| m == "view");
                 }
-                if let (true, Some(size), Stage::Idle) = (view, picture.size, &self.stage) {
+                if let (true, Some(size)) = (view, picture.size) {
                     self.viewer = Some(Viewer::new(ui.ctx(), size, texture.clone(), picture.file.clone(), picture.before.clone()));
                     return;
                 }
@@ -7592,8 +7685,14 @@ impl App {
     fn batch_strip(&mut self, ui: &mut egui::Ui, area: Rect) {
         let part = self.done();
         match self.batch.show(ui, area, &mut self.gallery, part) {
-            Some(batch::Act::Watch) => self.gallery.show(0),
-            Some(batch::Act::Show(i)) => self.gallery.show(i),
+            Some(batch::Act::Watch) => {
+                self.review = None;
+                self.gallery.show(0);
+            }
+            Some(batch::Act::Show(i)) => {
+                self.review = None;
+                self.gallery.show(i);
+            }
             Some(batch::Act::Keep(i)) => {
                 let Some(kept) = self.gallery.pictures[i].file.clone() else { return };
                 for file in self.batch.others(&kept) {
@@ -8283,6 +8382,7 @@ impl eframe::App for App {
         #[cfg(debug_assertions)]
         picture_of_itself(ui.ctx());
         self.listen(ui.ctx());
+        self.sync_review();
         self.video_drawn = false;
         self.popout_window(ui.ctx());
         // RefMods are hidden for video: close its panel if it was open.
@@ -8327,9 +8427,10 @@ impl eframe::App for App {
                 self.add_references(&ui.ctx().clone(), pictures);
             }
         }
-        // Ctrl+Enter still works behind it.
-        let idle = matches!(self.stage, Stage::Idle);
-        self.viewer = self.viewer.take().filter(|_| idle).and_then(|mut v| v.show(ui.ctx()).then_some(v));
+        // Ctrl+Enter still works behind it. A picture looked at in the large window stays
+        // there while work goes on, as long as it is a finished one being reviewed.
+        let can_view = matches!(self.stage, Stage::Idle | Stage::Writing) || self.review.is_some();
+        self.viewer = self.viewer.take().filter(|_| can_view).and_then(|mut v| v.show(ui.ctx()).then_some(v));
         self.tend_painter(&ui.ctx().clone());
         if self.settings.studio {
             self.studio.tend(ui.ctx());
@@ -8403,6 +8504,7 @@ impl eframe::App for App {
         // In a small window a drawer leaves no room for it.
         if area.width() > 160.0 {
             ui.scope_builder(part_of("picture", area), |ui| self.picture(ui));
+            self.review_back_button(ui, area, false);
             self.preview_popout_button(ui, area);
             if !self.gallery.open && self.popout.is_none() {
                 self.latest(ui, Pos2::new(egui::lerp(go.right()..=end - 44.0, side.max(prompt)), area.center().y - 26.0), "latest");
@@ -8640,7 +8742,8 @@ impl App {
     fn latest(&mut self, ui: &mut egui::Ui, middle: Pos2, salt: &'static str) {
         const MANY: usize = 6;
         const STEP: f32 = 22.0;
-        let Some(shown) = self.gallery.shown.filter(|_| matches!(self.stage, Stage::Idle)) else { return };
+        let viewing = matches!(self.stage, Stage::Idle | Stage::Writing) || self.review.is_some();
+        let Some(shown) = self.gallery.shown.filter(|_| viewing) else { return };
         let count = self.gallery.pictures.len();
         if count < 2 {
             return;
@@ -8660,6 +8763,10 @@ impl App {
             ui.painter().rect_filled(Rect::from_center_size(at, Vec2::splat(side)), 0.0, ink);
             if r.on_hover_text(if i == 0 { "Newest image" } else { "An earlier image" }).clicked() {
                 self.gallery.show(i);
+                if !matches!(self.stage, Stage::Idle) {
+                    self.review = self.gallery.pictures[i].file.clone();
+                    self.batch.watch();
+                }
             }
         }
     }
