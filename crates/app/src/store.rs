@@ -374,6 +374,9 @@ pub struct Settings {
     pub h3_pick: Option<PathBuf>,
     /// The picture LoRA the VIDEO pane draws its first frame with.
     pub video_first_lora: FirstLora,
+    /// Which preset the VIDEO pane's random video uses: "NSFW" (the default, adult and
+    /// explicit), "Cinematic", "Nature" or "Sci-Fi".
+    pub video_preset: Option<String>,
     /// Turns on a few-step (turbo) video LoRA for the VIDEO pane when none is on: 8 steps
     /// instead of 20. On until switched off.
     pub video_turbo: Option<bool>,

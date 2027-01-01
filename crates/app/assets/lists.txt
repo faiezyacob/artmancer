@@ -336,3 +336,143 @@ clean bright daylight, sweat beading on the skin
 dim lamplight, skin shining with oil and sweat
 a single warm practical lamp, soft sheen on bare shoulders
 high-contrast black and white, skin highlights glowing
+
+[video_acts]
+walking slowly through a busy night market lined with glowing food stalls
+riding a bicycle along a winding coastal road at sunrise
+dancing alone in an empty ballroom with tall windows
+running across a rain-soaked rooftop at night
+sitting by a train window as the countryside rolls past
+spinning in a field of tall golden grass
+rowing a small boat across a misty lake
+climbing a narrow stone staircase toward a bright doorway
+opening a heavy wooden door into a sunlit courtyard
+flying a paper plane from a hilltop over a sleeping town
+playing a violin on a quiet bridge at dusk
+chasing a red balloon through a crowded old street
+drinking coffee on a balcony overlooking the sea
+leaping between rooftops under a full moon
+
+[video_places]
+a rain-slicked city street lit by neon signs
+a sunlit kitchen with steam rising from a pot
+a quiet forest trail covered in fallen leaves
+a windswept beach under towering clouds
+a vintage train carriage passing through mountains
+a crowded night market with paper lanterns
+a snow-covered mountain village at dawn
+an old library with tall wooden shelves
+a rooftop garden above a sprawling city
+a misty harbour with fishing boats
+a cozy living room lit by a fireplace
+a desert road stretching toward distant mesas
+a flower market in early morning light
+a stone bridge over a slow river
+
+[video_shots]
+a steady wide shot
+a slow push in
+a slow pull back
+a handheld tracking shot following behind
+a smooth orbit around the subject
+a low-angle shot looking up
+a high overhead shot
+a close-up that slowly drifts across the face
+a one-take shot walking backward in front of the subject
+a static locked-off shot
+a gentle crane move rising over the scene
+a drifting side-on tracking shot
+
+[video_looks]
+warm golden-hour light and soft film grain
+cool blue hour light with deep shadows
+soft overcast daylight
+flickering neon and wet reflections
+warm candlelight and rich amber tones
+crisp winter sunlight and pale blue shadows
+hazy summer afternoon light
+dramatic low-key lighting with a single warm key
+pastel morning light and gentle contrast
+moody storm light with dark clouds
+sparkling firelight and soft bokeh
+bright natural daylight with vivid colour
+
+[nature_acts]
+a red fox trotting across fresh snow
+a family of ducks crossing a still pond
+a deer stepping carefully through a misty forest
+a hawk circling above a canyon
+a pod of dolphins leaping beside a boat
+an owl taking off silently at dusk
+a bear catching a salmon in a rushing river
+butterflies drifting through a meadow of wildflowers
+a whale rising to the surface and blowing spray
+a squirrel burying an acorn under fallen leaves
+a herd of wild horses galloping across the plains
+a kingfisher diving into a clear stream
+
+[nature_places]
+a misty pine forest at dawn
+a mountain meadow full of wildflowers
+a frozen lake beneath snowy peaks
+a rocky coastline with crashing waves
+a quiet pond bordered by reeds
+a waterfall in a mossy gorge
+a golden savanna at sunset
+a bamboo grove after rain
+a desert canyon with a winding river
+a windswept dune field under a clear sky
+a rain-soaked rainforest canopy
+a tide pool glinting on a rocky shore
+
+[nature_looks]
+soft morning mist and gentle golden light
+crisp clear daylight with vivid natural colour
+warm sunset light and long shadows
+cool overcast light and muted greens
+shimmering light on water
+dramatic storm light breaking through clouds
+hazy afternoon sun and warm tones
+deep forest shade with scattered sunbeams
+pale winter light and quiet contrast
+rich golden hour glow over the landscape
+
+[scifi_acts]
+walking through a neon-lit corridor as doors slide open ahead
+piloting a small spacecraft through an asteroid field
+stepping out of a landing pod onto an alien desert
+watching a vast city of floating towers from a balcony
+typing on a glowing console as holograms appear
+running through a rain-soaked cyberpunk market
+floating weightless inside a space station
+activating an ancient machine in a ruined temple
+riding a hover bike across a salt flat
+opening a crate that glows with blue light
+looking out of a train window as the train lifts into the sky
+walking into a portal at the end of a stone hall
+
+[scifi_places]
+a rain-soaked cyberpunk street full of neon signs
+the observation deck of a space station
+a desert planet with two moons on the horizon
+a vast futuristic city of glass towers
+a derelict laboratory lit by emergency lights
+the bridge of a starship flying through a nebula
+a neon-lit underground market
+a monochrome brutalist plaza in the rain
+a floating garden above the clouds
+a tunnel lit by pulsing blue strips
+an alien jungle with glowing plants
+a rooftop landing pad overlooking a megacity
+
+[scifi_looks]
+cool neon light and rain-slick reflections
+bright sterile white light with soft lens flare
+moody teal and orange cinema lighting
+glowing holographic light and deep shadows
+harsh sunlight and dusty atmospheric haze
+bioluminescent blue and violet light
+flickering emergency lights and drifting smoke
+crisp starlight and a glowing nebula
+chrome and glass reflecting sunset light
+soft volumetric light beams cutting through fog

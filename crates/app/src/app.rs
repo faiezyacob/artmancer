@@ -111,7 +111,7 @@ const TABS: [(Drawer, &str, f32, egui::Key, &str); 4] = [
     (Drawer::Styles, "STYLES", 116.0, egui::Key::L, "Looks to pick by an example (Ctrl+L)"),
     (Drawer::Character, "CHARACTER", 156.0, egui::Key::K, "Describe a person with lists and dice (Ctrl+K)"),
     (Drawer::RefMods, "REFMODS", 136.0, egui::Key::R, "Your characters and styles, each from a few pictures (Ctrl+R)"),
-    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a random adult video: rolls an idea, plans the prompt, draws the opening frame with your Character, then makes the video (Ctrl+M)"),
+    (Drawer::Video, "VIDEO", 84.0, egui::Key::M, "Make a random video from a preset (NSFW by default): rolls an idea, plans the prompt, draws the opening frame with your Character, then makes the video (Ctrl+M)"),
 ];
 const DELETE: &str = "Delete: moves it to the Recycle Bin";
 const CLOSE_PREVIEW: &str = "Close the preview (Esc)";
@@ -193,9 +193,27 @@ struct VideoPlan {
     step: PlanStep,
 }
 
-/// A random NSFW video idea of the VIDEO pane: what happens, where, how it is filmed and the
-/// look. Each part comes from a list (`nsfw_acts`, `nsfw_places`, `nsfw_shots`, `nsfw_looks`),
-/// which can be edited in Settings, Lists.
+/// One preset of the VIDEO pane's random video: which lists the idea is rolled from, and
+/// whether it is the adult, explicit one. NSFW is the default and keeps the nsfw_* lists.
+struct VideoPreset {
+    name: &'static str,
+    acts: &'static str,
+    places: &'static str,
+    shots: &'static str,
+    looks: &'static str,
+    nsfw: bool,
+}
+
+static VIDEO_PRESETS: [VideoPreset; 4] = [
+    VideoPreset { name: "NSFW", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", nsfw: true },
+    VideoPreset { name: "Cinematic", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", nsfw: false },
+    VideoPreset { name: "Nature", acts: "nature_acts", places: "nature_places", shots: "video_shots", looks: "nature_looks", nsfw: false },
+    VideoPreset { name: "Sci-Fi", acts: "scifi_acts", places: "scifi_places", shots: "video_shots", looks: "scifi_looks", nsfw: false },
+];
+
+/// A random video idea of the VIDEO pane: what happens, where, how it is filmed and the
+/// look. Each part comes from a list of the chosen preset (the nsfw_* lists for NSFW), which
+/// can be edited in Settings, Lists.
 #[derive(Clone, PartialEq)]
 struct VideoIdea {
     action: String,
@@ -1539,17 +1557,25 @@ impl App {
         self.lists.draw(&format!("__{name}__"), new_seed()).map(|d| d.text).unwrap_or_default()
     }
 
+    /// The preset the random video uses: the one picked, or NSFW (the default).
+    fn video_preset(&self) -> &'static VideoPreset {
+        let wanted = self.settings.video_preset.as_deref().unwrap_or("NSFW");
+        VIDEO_PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(wanted)).unwrap_or(&VIDEO_PRESETS[0])
+    }
+
     /// Throws the dice for the whole random video idea: action, place, camera and look.
     fn roll_video_idea(&mut self) {
-        self.video_idea.action = self.draw_video_list("nsfw_acts");
-        self.video_idea.place = self.draw_video_list("nsfw_places");
-        self.video_idea.shot = self.draw_video_list("nsfw_shots");
-        self.video_idea.look = self.draw_video_list("nsfw_looks");
+        let preset = self.video_preset();
+        self.video_idea.action = self.draw_video_list(preset.acts);
+        self.video_idea.place = self.draw_video_list(preset.places);
+        self.video_idea.shot = self.draw_video_list(preset.shots);
+        self.video_idea.look = self.draw_video_list(preset.looks);
     }
 
     /// Throws the dice for one part of the idea: 0 action, 1 place, 2 camera, 3 look.
     fn roll_video_part(&mut self, part: usize) {
-        let list = ["nsfw_acts", "nsfw_places", "nsfw_shots", "nsfw_looks"][part.min(3)];
+        let preset = self.video_preset();
+        let list = [preset.acts, preset.places, preset.shots, preset.looks][part.min(3)];
         let drawn = self.draw_video_list(list);
         match part {
             0 => self.video_idea.action = drawn,
@@ -1716,8 +1742,13 @@ impl App {
             brief.push_str("Choose the subject's outfit yourself, as a real person would wear it in this place while doing this action from this starting pose, and state it in the second sentence. The clothes in the subject description are only a suggestion: use garments, colours and accessories that suit the scene. ");
         }
         brief.push_str("Keep the subject's face, hair, age and body as described. ");
-        // Adult, explicit content is what the VIDEO pane makes; the subject is an adult.
-        brief.push_str("The subject is an adult. Explicit adult sexual content is wanted: describe the sexual acts plainly and in detail, with the bodies, the movement and the sounds. ");
+        // The preset sets what kind of video it is: NSFW is the adult, explicit one; the others
+        // are general videos. The subject is an adult either way.
+        if self.video_preset().nsfw {
+            brief.push_str("The subject is an adult. Explicit adult sexual content is wanted: describe the sexual acts plainly and in detail, with the bodies, the movement and the sounds. ");
+        } else {
+            brief.push_str("Make an absorbing, cinematic and believable video of this idea: describe what is seen and heard plainly and in detail. The subject is an adult. ");
+        }
         let fallback = format!(
             "One continuous live-action shot of {}{}.",
             if person.trim().is_empty() { "the subject".to_string() } else { person.trim().to_string() },
@@ -1886,10 +1917,12 @@ impl App {
         self.generate();
     }
 
-    /// The video pane on the right: rolls a random NSFW video idea and makes it. Each part of
-    /// the idea can be rolled again or picked from its list; the LoRA is matched to the action
-    /// or picked by hand. With the prompt box empty, the Generate button makes the idea shown.
+    /// The video pane on the right: rolls a random video idea from the chosen preset (NSFW,
+    /// the adult and explicit default, or a general one) and makes it. Each part of the idea
+    /// can be rolled again or picked from its list; the LoRA is matched to the action or
+    /// picked by hand. With the prompt box empty, the Generate button makes the idea shown.
     fn video_panel(&mut self, ui: &mut egui::Ui) {
+        let preset = self.video_preset();
         if self.video_idea.empty() {
             self.roll_video_idea();
         }
@@ -1902,12 +1935,27 @@ impl App {
         let mut make_this = false;
         let mut pick_lora: Option<Option<PathBuf>> = None;
         let mut pick_first: Option<FirstLora> = None;
+        let mut pick_preset: Option<&'static str> = None;
         let mut character = self.settings.character.on;
         let mut character_changed = false;
 
-        ui.label(RichText::new("RANDOM NSFW VIDEO").font(theme::black(20.0)));
+        ui.label(RichText::new("RANDOM VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls an adult idea, plans the prompt with your Character as its subject (a fresh outfit each clip, fitted to the scene), draws the opening frame with Krea 2 and the picture LoRA you pick, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
+        ui.label(theme::muted("Rolls a random idea from the chosen preset (NSFW is the adult, explicit one), plans the prompt with your Character as its subject (a fresh outfit each clip, fitted to the scene), draws the opening frame with Krea 2 and the picture LoRA you pick, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
+        line(ui, "Preset", |ui| {
+            let button = dropdown(ui, preset.name, theme::TEXT).on_hover_text("The kind of random video the pane rolls: NSFW is the adult, explicit preset; Cinematic, Nature and Sci-Fi are general videos. Each preset rolls from its own lists.");
+            egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
+                ui.set_width(360.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for p in VIDEO_PRESETS.iter() {
+                    let about = if p.nsfw { "adult, explicit" } else { "general video" };
+                    if choice_row(ui, p.name, about, p.name == preset.name).clicked() {
+                        pick_preset = Some(p.name);
+                        ui.close();
+                    }
+                }
+            });
+        });
         // Which video model this pane will run on, and why: FL2VA, or Ref2VA when identity
         // pictures or a Ref2VA-trained LoRA are on.
         let ref2va_now = self.h3_uses_ref2va();
@@ -1969,7 +2017,7 @@ impl App {
         ui.add_space(4.0);
 
         // Each part of the idea: a dice for another one, and a menu of all entries.
-        let lists = [("Action", "nsfw_acts"), ("Place", "nsfw_places"), ("Camera", "nsfw_shots"), ("Look", "nsfw_looks")];
+        let lists = [("Action", preset.acts), ("Place", preset.places), ("Camera", preset.shots), ("Look", preset.looks)];
         for (i, (label, list)) in lists.into_iter().enumerate() {
             let entries = self.video_list_entries(list);
             let value = match i {
@@ -2147,6 +2195,12 @@ impl App {
         // Picks made in the menus first, then the dice, so a roll is not put back to the old idea.
         if idea != self.video_idea {
             self.video_idea = idea.clone();
+        }
+        if let Some(name) = pick_preset {
+            self.settings.video_preset = Some(name.to_string());
+            self.save_settings();
+            // The old idea came from the other preset's lists: roll a new one from these.
+            roll_all = true;
         }
         if roll_all {
             self.roll_video_idea();
