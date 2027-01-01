@@ -1774,10 +1774,28 @@ fn make_video(model: &mut Option<Model>, order: VideoOrder, stop: &AtomicBool, t
     }
     let Some(Model::H3(h3)) = model.as_mut() else { unreachable!("loaded above") };
     h3.engine.set_loras(&loras).map_err(BackendError::Candle)?;
-    let on_phase = |phase| match phase {
-        minimax_h3::pipeline::Phase::Loading(what, part) => tell(News::Loading(what, part)),
-        minimax_h3::pipeline::Phase::Step { done, .. } => tell(News::Progress(Progress::Step(done))),
-        minimax_h3::pipeline::Phase::Clip { index, of } => tell(News::Clip { index, of }),
+    // Every phase and step goes into the log with the time and the graphics memory free, so a
+    // crash or a slow step can be told apart afterwards.
+    let mut last_loading = String::new();
+    let on_phase = |phase| {
+        let free = gpu::memory(&device).map_or(String::new(), |(free, _)| format!(", {:.1} GB free", free as f64 / 1e9));
+        match phase {
+            minimax_h3::pipeline::Phase::Loading(what, part) => {
+                if what != last_loading && part == 0.0 {
+                    log(&format!("{:7.1}s loading {what}{free}", start.elapsed().as_secs_f32()));
+                    last_loading = what.to_string();
+                }
+                tell(News::Loading(what, part));
+            }
+            minimax_h3::pipeline::Phase::Step { done, of } => {
+                log(&format!("{:7.1}s step {done}/{of}{free}", start.elapsed().as_secs_f32()));
+                tell(News::Progress(Progress::Step(done)));
+            }
+            minimax_h3::pipeline::Phase::Clip { index, of } => {
+                log(&format!("{:7.1}s clip {index}/{of}{free}", start.elapsed().as_secs_f32()));
+                tell(News::Clip { index, of });
+            }
+        }
     };
     let clip = if let Some(s) = long_seconds {
         let request = minimax_h3::pipeline::LongRequest {
