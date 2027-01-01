@@ -190,7 +190,7 @@ impl ZImagePipeline {
         conv::quick(&self.device);
         self.model.wake_ends()?;
         let size = self.model.blocks().block_size();
-        self.model.blocks().set_resident(fitting(&self.device, size, width * height));
+        self.model.blocks().fit_picture(fitting(&self.device, size, width * height));
         let device = &self.device;
         // Many of them would cost more time than they are worth.
         let every = steps.div_ceil(12);

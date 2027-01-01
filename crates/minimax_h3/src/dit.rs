@@ -831,13 +831,14 @@ fn cpu_noise(shape: &[usize], seed: u64) -> Result<Tensor> {
 
 impl Dit {
     /// One denoising step: the velocity of both latents at the given sigmas.
-    pub fn forward(&self, input: &ForwardInput) -> Result<ForwardOutput> {
+    pub fn forward(&mut self, input: &ForwardInput) -> Result<ForwardOutput> {
         self.forward_until(input, || false)?.ok_or_else(|| candle_core::Error::msg("stopped"))
     }
 
     /// `forward`, asking `stopped` before each block; `None` when it says yes, so that a long
-    /// step can be given up part way through instead of running to its end.
-    pub fn forward_until(&self, input: &ForwardInput, mut stopped: impl FnMut() -> bool) -> Result<Option<ForwardOutput>> {
+    /// step can be given up part way through instead of running to its end. Also lets go of the
+    /// blocks kept on the card as soon as another app is respected, even in the middle of a step.
+    pub fn forward_until(&mut self, input: &ForwardInput, mut stopped: impl FnMut() -> bool) -> Result<Option<ForwardOutput>> {
         if stopped() {
             return Ok(None);
         }
@@ -918,7 +919,7 @@ impl Dit {
         let h = Tensor::cat(&refs, 1)?;
 
         let rope = Rope::new(&layout.positions, &self.ends.inv_freq, &self.device)?;
-        let Some(x) = self.blocks.run_until(h, None, |block, x| block.forward(x, &time, &layout.segments, &rope), &mut stopped)? else {
+        let Some(x) = self.blocks.run_until_respecting(h, None, |block, x| block.forward(x, &time, &layout.segments, &rope), &mut stopped)? else {
             return Ok(None);
         };
 

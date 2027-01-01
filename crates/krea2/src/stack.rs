@@ -32,6 +32,14 @@ pub fn spare() -> usize {
     if respecting() { RESPECT_SPARE } else { SPARE }
 }
 
+/// While another app is respected, how many blocks of `block` bytes may stay on the card for a
+/// picture: at most half of what fits beside `RESPECT_SPARE`, because every step needs memory
+/// of its own for the work between the blocks. `free` is the graphics memory free before the
+/// blocks are put on the card.
+pub fn respect_blocks(free: usize, block: usize) -> usize {
+    free.saturating_sub(RESPECT_SPARE) / 2 / block.max(1)
+}
+
 pub trait Block: Sized {
     fn to_device(&self, device: &Device) -> Result<Self>;
     /// Bytes.
@@ -61,6 +69,17 @@ impl<B: Block> Stack<B> {
     pub fn set_resident(&mut self, blocks: usize) {
         self.resident = blocks.min(self.all.len()).min(self.limit);
         self.awake.truncate(self.resident);
+    }
+
+    /// Sets the blocks kept on the card for a picture. While another app is respected they are
+    /// also capped to `respect_blocks`, so the steps keep `RESPECT_SPARE` free.
+    pub fn fit_picture(&mut self, blocks: usize) {
+        self.limit = if respecting() {
+            gpu::memory(&self.device).map_or(0, |(free, _)| respect_blocks(free, self.block_size()))
+        } else {
+            usize::MAX
+        };
+        self.set_resident(blocks);
     }
 
     /// Caps how many blocks stay on the card at once, also for a later `adapt`.
@@ -143,6 +162,46 @@ impl<B: Block> Stack<B> {
         for (i, block) in self.all.iter().enumerate().filter(|(i, _)| Some(*i) != skip) {
             if stopped() {
                 return Ok(None);
+            }
+            x = match self.awake.get(i) {
+                Some(copy) => forward(copy, &x)?,
+                None => {
+                    lap("the rest")?;
+                    let copy = block.to_device(&self.device)?;
+                    lap("copying from main memory")?;
+                    forward(&copy, &x)?
+                }
+            };
+            // Memory that was used and is free again counts as used until the
+            // step ends, so this also sees the peaks inside the block.
+            if let Some((free, _)) = gpu::memory(&self.device) {
+                self.lowest.set(Some(self.lowest.get().map_or(free, |l| l.min(free))));
+            }
+        }
+        Ok(Some(x))
+    }
+
+    /// `run_until`, but before each block it drops the blocks kept on the card while another
+    /// app is respected, so room is made for an app opened in the middle of a step too and
+    /// not only between steps.
+    pub fn run_until_respecting(&mut self, mut x: Tensor, skip: Option<usize>, forward: impl Fn(&B, &Tensor) -> Result<Tensor>, mut stopped: impl FnMut() -> bool) -> Result<Option<Tensor>> {
+        for (i, block) in self.all.iter().enumerate().filter(|(i, _)| Some(*i) != skip) {
+            if stopped() {
+                return Ok(None);
+            }
+            if respecting() {
+                let keep = if self.limit == usize::MAX {
+                    // Respect just started during this step: keep only blocks that leave the
+                    // reserve free right now.
+                    let size = self.block_size().max(1);
+                    gpu::memory(&self.device).map_or(0, |(free, _)| free.saturating_sub(spare()) / 2 / size)
+                } else {
+                    self.limit
+                };
+                if self.awake.len() > keep {
+                    self.awake.truncate(keep);
+                    self.device.synchronize()?;
+                }
             }
             x = match self.awake.get(i) {
                 Some(copy) => forward(copy, &x)?,

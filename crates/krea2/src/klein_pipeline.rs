@@ -245,7 +245,7 @@ impl KleinPipeline {
         // Pictures to edit come along in every block.
         let known: usize = edit.iter().map(|e| e.width * e.height).sum();
         let size = self.model.blocks().block_size();
-        self.model.blocks().set_resident(fitting(&self.device, size, width * height + known));
+        self.model.blocks().fit_picture(fitting(&self.device, size, width * height + known));
         let device = &self.device;
         // Many of them would cost more time than they are worth.
         let every = steps.div_ceil(12);

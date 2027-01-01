@@ -49,6 +49,16 @@ impl Watch {
         active
     }
 
+    /// Looks again in the background every quarter second, so an app opened during a long step,
+    /// a load or the prompt writer is noticed without waiting for the next job or step.
+    pub fn watch_in_background(&self) {
+        let watch = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            watch.sync();
+        });
+    }
+
     /// The respected app that is open now, without changing anything. For the settings page.
     pub fn current(&self) -> Option<String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

@@ -220,6 +220,7 @@ impl Worker {
         let (out, news) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let watch = respect::Watch::default();
+        watch.watch_in_background();
         let (stopped, tell_out, tell_ctx) = (stop.clone(), out.clone(), ctx.clone());
         let (tell_watch, job_watch) = (watch.clone(), watch.clone());
         log(&format!("Artmancer, {}", store::version()));

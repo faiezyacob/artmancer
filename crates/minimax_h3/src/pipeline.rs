@@ -31,7 +31,9 @@ pub const FPS: f32 = 24.0;
 pub const CONDITION_KEEP: f32 = 0.999;
 
 /// DiT blocks that stay on the card while the app makes room for another app, such as a game.
-const RESPECT_BLOCKS: usize = 2;
+/// None: a clip's own working memory is large, so every block is streamed from main memory
+/// while another app is open, leaving it as much of the card as the clip can.
+const RESPECT_BLOCKS: usize = 0;
 
 /// A reference picture for MiniMax H3's reference-to-video (the identity references): the
 /// picture resized to its reference canvas, sides multiples of 32. These are `<Picture 1>`,

@@ -337,7 +337,7 @@ impl QwenImage21 {
         // What is known of the pictures to edit comes along in every block.
         let known: usize = edit.iter().map(|e| e.width * e.height).sum();
         let size = self.model.blocks().block_size();
-        self.model.blocks().set_resident(fitting(&self.device, size, width * height + known / 8));
+        self.model.blocks().fit_picture(fitting(&self.device, size, width * height + known / 8));
         let device = &self.device;
         // Many of them would cost more time than they are worth.
         let every = steps.div_ceil(12);

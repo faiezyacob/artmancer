@@ -346,7 +346,7 @@ impl Krea2 {
         // Pictures to edit come along in every block.
         let known: usize = beside().map(|e| e.mask.as_ref().map_or(e.pixels.width * e.pixels.height, |m| 256 * m.iter().filter(|on| **on).count())).sum();
         let size = self.dit.blocks().block_size();
-        self.dit.blocks().set_resident(self.resident.unwrap_or_else(|| fitting(&self.device, size, width * height + known)));
+        self.dit.blocks().fit_picture(self.resident.unwrap_or_else(|| fitting(&self.device, size, width * height + known)));
         let shaken = if self.variety > 0.0 { Some(variety::shaken(&context, self.variety, seed)?) } else { None };
         let early = shaken.as_ref().map(|s| (s, variety::steps(steps)));
         let device = &self.device;

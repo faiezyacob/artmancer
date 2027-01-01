@@ -188,7 +188,7 @@ impl MossImage {
         conv::quick(&self.device);
         self.moss.wake_ends()?;
         let size = self.moss.blocks().block_size();
-        self.moss.blocks().set_resident(fitting(&self.device, size, width * height));
+        self.moss.blocks().fit_picture(fitting(&self.device, size, width * height));
         let device = &self.device;
         // Fifty of them would cost more time than they are worth.
         let every = steps.div_ceil(12);
