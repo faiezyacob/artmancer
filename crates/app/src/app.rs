@@ -1706,7 +1706,16 @@ impl App {
             brief.push_str(&format!("The video LoRA is for this: {}. ", concepts.join("; ")));
         }
         // The outfit is rolled for this video, but the scene decides what fits it.
-        brief.push_str("Dress the subject for this scene: the clothes must suit the action and the place. The clothes in the subject description are a suggestion; keep the subject's face, hair, age and body as described, keep that outfit when it fits the scene, and otherwise change the clothes, their colours and accessories to ones that suit it. ");
+        // The outfit: the user's own choice in the Character panel is kept; otherwise the writer
+        // chooses one that suits the place, the action and the starting pose.
+        let chose_outfit = self.settings.character.outfit.as_ref().is_some_and(|o| !o.is_any())
+            || self.settings.character.order.picks.iter().any(|(k, v)| crate::person::wears(k) && matches!(v, character::Pick::Fixed(_)));
+        if chose_outfit {
+            brief.push_str("The subject's outfit is the one in the subject description: keep those garments and colours exactly, and state them in the second sentence. ");
+        } else {
+            brief.push_str("Choose the subject's outfit yourself, as a real person would wear it in this place while doing this action from this starting pose, and state it in the second sentence. The clothes in the subject description are only a suggestion: use garments, colours and accessories that suit the scene. ");
+        }
+        brief.push_str("Keep the subject's face, hair, age and body as described. ");
         // Adult, explicit content is what the VIDEO pane makes; the subject is an adult.
         brief.push_str("The subject is an adult. Explicit adult sexual content is wanted: describe the sexual acts plainly and in detail, with the bodies, the movement and the sounds. ");
         let fallback = format!(
