@@ -176,6 +176,11 @@ const WORN: [&str; 3] = ["Clothes", "Costume", "Accessories"];
 /// The sections that say what happens, where, and how it is seen.
 const SCENE: [&str; 3] = ["Pose", "Place", "Camera"];
 
+/// Whether a field of the Character describes what is worn (clothes, costume, accessories).
+pub fn wears(key: &str) -> bool {
+    SECTIONS.iter().filter(|s| WORN.contains(&s.0)).any(|s| s.1.iter().any(|(k, _)| *k == key))
+}
+
 /// What makes a face that of one person. With a RefMod on, words for it only spoil the likeness.
 const FACE: [&str; 12] = [
     "origin_age", "origin_ethnicity", "eye_color", "eye_shape", "eyebrows", "eyelashes", "face_shape", "nose_shape", "lip_shape", "jawline", "chin_shape", "skin_finish",

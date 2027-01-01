@@ -1659,8 +1659,19 @@ impl App {
         // The LoRA for the action is turned on (unless a LoRA was picked by hand).
         let matched = self.pick_video_lora(&idea.action);
         // The writer's idea: the person of the Character panel, the rolled idea, the user's own
-        // words, and what the action LoRAs are for.
-        let who = Character { on: self.has_person(), ..self.settings.character.clone() };
+        // words, and what the action LoRAs are for. The person keeps their face, hair, age and
+        // body, but gets a new outfit rolled for every video and brings no pose or place of its
+        // own: those come from the video idea, so clips are not all in the same clothes and place.
+        let mut who = Character { on: self.has_person(), ..self.settings.character.clone() }.person_only();
+        if who.on {
+            let drawn = self.settings.character.order.person();
+            for (key, value) in drawn {
+                if !crate::person::wears(key) && who.order.picks.contains_key(key) {
+                    who.order.picks.insert(key.to_string(), character::Pick::Fixed(value));
+                }
+            }
+            who.order.seed = new_seed().into();
+        }
         let person = who.words("", false, self.outfit(), true);
         let scene = idea.words();
         // The user's own words are the idea too; a prompt the writer wrote for an earlier video
@@ -1694,6 +1705,8 @@ impl App {
         if !concepts.is_empty() {
             brief.push_str(&format!("The video LoRA is for this: {}. ", concepts.join("; ")));
         }
+        // The outfit is rolled for this video, but the scene decides what fits it.
+        brief.push_str("Dress the subject for this scene: the clothes must suit the action and the place. The clothes in the subject description are a suggestion; keep the subject's face, hair, age and body as described, keep that outfit when it fits the scene, and otherwise change the clothes, their colours and accessories to ones that suit it. ");
         // Adult, explicit content is what the VIDEO pane makes; the subject is an adult.
         brief.push_str("The subject is an adult. Explicit adult sexual content is wanted: describe the sexual acts plainly and in detail, with the bodies, the movement and the sounds. ");
         let fallback = format!(
