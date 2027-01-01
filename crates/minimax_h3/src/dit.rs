@@ -58,10 +58,42 @@ pub struct Reference<'a> {
     pub latent: &'a Tensor,
 }
 
+/// Rows of the second dimension to work on at once: about 4 million numbers a chunk, so the
+/// working tensors of a long clip stay small instead of several gigabytes.
+fn chunk_rows(dims: &[usize]) -> usize {
+    let per: usize = dims.get(2..).map_or(1, |d| d.iter().product::<usize>()).max(1);
+    (4_000_000 / per).max(1)
+}
+
+/// Runs `f` over the second dimension of `x` in chunks and joins the results. Every row is
+/// independent, so the result is the same as working on all of it at once, with less memory
+/// in between (a 15-second clip has about 42,000 rows).
+fn in_chunks(x: &Tensor, mut f: impl FnMut(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
+    let dims = x.dims();
+    if dims.len() < 2 {
+        return f(x);
+    }
+    let n = dims[1];
+    let step = chunk_rows(dims);
+    if step >= n {
+        return f(x);
+    }
+    let mut out = Vec::with_capacity(n.div_ceil(step));
+    let mut start = 0;
+    while start < n {
+        let len = step.min(n - start);
+        out.push(f(&x.narrow(1, start, len)?)?);
+        start += len;
+    }
+    Tensor::cat(&out, 1)
+}
+
 fn rms(x: &Tensor, scale: &Tensor) -> Result<Tensor> {
-    let t = x.to_dtype(DType::F32)?;
-    let r = (t.sqr()?.mean_keepdim(D::Minus1)? + EPS)?.sqrt()?;
-    t.broadcast_div(&r)?.broadcast_mul(scale)?.to_dtype(x.dtype())
+    in_chunks(x, |part| {
+        let t = part.to_dtype(DType::F32)?;
+        let r = (t.sqr()?.mean_keepdim(D::Minus1)? + EPS)?.sqrt()?;
+        t.broadcast_div(&r)?.broadcast_mul(scale)?.to_dtype(part.dtype())
+    })
 }
 
 #[derive(Clone)]
@@ -175,16 +207,19 @@ impl Rope {
         })
     }
 
-    /// `x`: `[1, heads, S, HEAD_DIM]`.
+    /// `x`: `[1, heads, S, HEAD_DIM]`. Heads are taken a few at a time, so the f32 working
+    /// tensors do not grow with the whole clip.
     fn apply(&self, x: &Tensor) -> Result<Tensor> {
         let dt = x.dtype();
-        let x = x.to_dtype(DType::F32)?;
-        let a = x.narrow(3, 0, ROTARY_PAIRS)?;
-        let b = x.narrow(3, ROTARY_PAIRS, ROTARY_PAIRS)?;
-        let rot_a = (a.broadcast_mul(&self.cos)? - b.broadcast_mul(&self.sin)?)?;
-        let rot_b = (b.broadcast_mul(&self.cos)? + a.broadcast_mul(&self.sin)?)?;
-        let rest = x.narrow(3, 2 * ROTARY_PAIRS, HEAD_DIM - 2 * ROTARY_PAIRS)?;
-        Tensor::cat(&[rot_a, rot_b, rest], 3)?.to_dtype(dt)
+        in_chunks(x, |part| {
+            let p = part.to_dtype(DType::F32)?;
+            let a = p.narrow(3, 0, ROTARY_PAIRS)?;
+            let b = p.narrow(3, ROTARY_PAIRS, ROTARY_PAIRS)?;
+            let rot_a = (a.broadcast_mul(&self.cos)? - b.broadcast_mul(&self.sin)?)?;
+            let rot_b = (b.broadcast_mul(&self.cos)? + a.broadcast_mul(&self.sin)?)?;
+            let rest = p.narrow(3, 2 * ROTARY_PAIRS, HEAD_DIM - 2 * ROTARY_PAIRS)?;
+            Tensor::cat(&[rot_a, rot_b, rest], 3)?.to_dtype(dt)
+        })
     }
 }
 
@@ -273,10 +308,13 @@ impl Mlp {
     }
 
     /// The first half of `fc1`'s output is the gate for the second half, which is the value.
+    /// Rows go through in chunks: for a long clip the whole wide layer would be several GB.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let both = self.fc1.forward(x)?;
-        let parts = both.chunk(2, D::Minus1)?;
-        self.fc2.forward(&(parts[0].silu()? * &parts[1])?)
+        in_chunks(x, |part| {
+            let both = self.fc1.forward(part)?;
+            let halves = both.chunk(2, D::Minus1)?;
+            self.fc2.forward(&(halves[0].silu()? * &halves[1])?)
+        })
     }
 }
 
@@ -285,10 +323,12 @@ fn modulate(x: &Tensor, scale: &Tensor, shift: &Tensor, segments: &[(usize, usiz
     let dt = x.dtype();
     let mut parts = Vec::with_capacity(segments.len());
     for &(a, b, row) in segments {
-        let part = x.narrow(1, a, b - a)?.to_dtype(DType::F32)?;
         let s = (scale.narrow(0, row, 1)? + 1.0)?;
-        let y = part.broadcast_mul(&s)?.broadcast_add(&shift.narrow(0, row, 1)?)?;
-        parts.push(y.to_dtype(dt)?);
+        let sh = shift.narrow(0, row, 1)?;
+        parts.push(in_chunks(&x.narrow(1, a, b - a)?, |part| {
+            let y = part.to_dtype(DType::F32)?.broadcast_mul(&s)?.broadcast_add(&sh)?;
+            y.to_dtype(dt)
+        })?);
     }
     Tensor::cat(&parts, 1)
 }
@@ -299,8 +339,16 @@ fn gated_add(x: &Tensor, other: &Tensor, gate: &Tensor, segments: &[(usize, usiz
     let mut parts = Vec::with_capacity(segments.len());
     for &(a, b, row) in segments {
         let g = gate.narrow(0, row, 1)?.to_dtype(dt)?;
-        let o = other.narrow(1, a, b - a)?.broadcast_mul(&g)?;
-        parts.push((x.narrow(1, a, b - a)? + o)?);
+        let (xs, os) = (x.narrow(1, a, b - a)?, other.narrow(1, a, b - a)?);
+        let n = b - a;
+        let step = chunk_rows(xs.dims()).min(n.max(1));
+        let mut start = 0;
+        while start < n {
+            let len = step.min(n - start);
+            let o = os.narrow(1, start, len)?.broadcast_mul(&g)?;
+            parts.push((xs.narrow(1, start, len)? + o)?);
+            start += len;
+        }
     }
     Tensor::cat(&parts, 1)
 }
