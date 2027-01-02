@@ -1855,6 +1855,14 @@ impl App {
             self.notice = Some("Planning the prompt needs a model that writes, such as the Krea 2 text encoder.".into());
             return;
         };
+        // A random Archetype/Cosplay choice rolls a fresh costume from its group before each
+        // video, as it does before each picture. A specific costume stays exactly as chosen.
+        let own_is_random = self.settings.character.outfit.as_ref().is_some_and(Outfit::is_any);
+        if own_is_random && self.outfit() == self.settings.character.outfit.as_ref() {
+            self.character.whom = self.whom();
+            self.character.roll_outfit(&mut self.settings.character);
+            self.save_settings();
+        }
         // The LoRA for the action is turned on (unless a LoRA was picked by hand).
         let matched = self.pick_video_lora(&idea.action);
         // The writer's idea: the person of the Character panel, the rolled idea, the user's own
