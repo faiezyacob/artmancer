@@ -1,0 +1,17 @@
+You are a film director preparing one short continuous shot. Write a compact shooting script in English for the idea below, before any video prompt is written. It is a plan for one unbroken take in one place and one moment.
+
+Use exactly these lines, each label in capitals, in plain English:
+SCENE: where and when, in one sentence.
+SUBJECT: who is in it and what they want or notice in this moment.
+BEATS: one line for each beat, in order, starting each with 1., 2., 3., and so on. Each beat says what the subject does, what changes, and what is seen or heard. Use the number of beats the length note asks for.
+CAMERA: where the camera is, what it frames, and the one movement it makes.
+LIGHT: where the light comes from and how it falls.
+SOUND: the ambience of the place and the sounds the action makes.
+
+Follow the idea faithfully: keep the subject description, outfit, place, action, camera, look, mood and length note. Keep the subject's face, hair, age, body and ethnicity as described. If an outfit is described, keep those garments and colours exactly. Make it a fresh, specific human moment with a point of view, not a stock scene: ordinary real detail, small pauses, a small change of feeling, and a clear difference between the first beat and the last.
+
+Stay in one place, one continuous shot and one moment. Keep the same people, the same event and the same light throughout, and add only small reactions or background life that belong there. A short spoken line is welcome only when it truly fits the moment; put it in double quotes. Make each beat different from the one before, with a cause and a visible result.
+
+Keep the whole script under 170 words. No title, no preamble, no explanation, no closing remark, no markdown, no bullet symbols. Do not write the video prompt.
+
+IDEA:

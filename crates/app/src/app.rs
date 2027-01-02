@@ -207,19 +207,24 @@ struct VideoPreset {
     shots: &'static str,
     looks: &'static str,
     moods: &'static str,
+    /// Whether the writer first drafts a short English scene script. Suitable where a person
+    /// acts through beats (NSFW, Everyday, Adventure, Sci-Fi, Fantasy, Retro, Comedy). Not for
+    /// Cinematic, where a literal script can stiffen a visual moment, and not for Nature, which
+    /// has no character story to script.
+    script: bool,
     nsfw: bool,
 }
 
 static VIDEO_PRESETS: [VideoPreset; 9] = [
-    VideoPreset { name: "NSFW", about: "adult, explicit", tone: "", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", moods: "nsfw_moods", nsfw: true },
-    VideoPreset { name: "Cinematic", about: "films with a story", tone: "Make an absorbing, cinematic and believable short scene of this idea", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", moods: "video_moods", nsfw: false },
-    VideoPreset { name: "Everyday", about: "realistic slice-of-life moments", tone: "Make a warm, observant slice-of-life scene of this idea, as ordinary and real as a documentary", acts: "everyday_acts", places: "everyday_places", shots: "everyday_shots", looks: "everyday_looks", moods: "everyday_moods", nsfw: false },
-    VideoPreset { name: "Adventure", about: "outdoor journeys and action", tone: "Make a thrilling, grounded adventure scene of this idea, with real weight, effort and danger", acts: "adventure_acts", places: "adventure_places", shots: "adventure_shots", looks: "adventure_looks", moods: "adventure_moods", nsfw: false },
-    VideoPreset { name: "Nature", about: "wildlife and landscapes", tone: "Make a calm, vivid nature film of this idea, true to how the animals, weather and light really look", acts: "nature_acts", places: "nature_places", shots: "nature_shots", looks: "nature_looks", moods: "nature_moods", nsfw: false },
-    VideoPreset { name: "Sci-Fi", about: "the future and other worlds", tone: "Make a sleek, believable science-fiction scene of this idea", acts: "scifi_acts", places: "scifi_places", shots: "scifi_shots", looks: "scifi_looks", moods: "scifi_moods", nsfw: false },
-    VideoPreset { name: "Fantasy", about: "magic, myths and quests", tone: "Make an epic, storybook fantasy scene of this idea, with magic that has weight and glows", acts: "fantasy_acts", places: "fantasy_places", shots: "fantasy_shots", looks: "fantasy_looks", moods: "fantasy_moods", nsfw: false },
-    VideoPreset { name: "Retro", about: "grainy 80s home video", tone: "Make a warm, grainy 1980s home-video clip of this idea, with bright colours, synth-era fashion and a playful mood", acts: "retro_acts", places: "retro_places", shots: "retro_shots", looks: "retro_looks", moods: "retro_moods", nsfw: false },
-    VideoPreset { name: "Comedy", about: "funny, light-hearted clips", tone: "Make a funny, light-hearted scene of this idea, with a clear joke, physical comedy, good timing and expressive faces", acts: "comedy_acts", places: "comedy_places", shots: "comedy_shots", looks: "comedy_looks", moods: "comedy_moods", nsfw: false },
+    VideoPreset { name: "NSFW", about: "adult, explicit", tone: "", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", moods: "nsfw_moods", script: true, nsfw: true },
+    VideoPreset { name: "Cinematic", about: "films with a story", tone: "Make an absorbing, cinematic and believable short scene of this idea", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", moods: "video_moods", script: false, nsfw: false },
+    VideoPreset { name: "Everyday", about: "realistic slice-of-life moments", tone: "Make a warm, observant slice-of-life scene of this idea, as ordinary and real as a documentary", acts: "everyday_acts", places: "everyday_places", shots: "everyday_shots", looks: "everyday_looks", moods: "everyday_moods", script: true, nsfw: false },
+    VideoPreset { name: "Adventure", about: "outdoor journeys and action", tone: "Make a thrilling, grounded adventure scene of this idea, with real weight, effort and danger", acts: "adventure_acts", places: "adventure_places", shots: "adventure_shots", looks: "adventure_looks", moods: "adventure_moods", script: true, nsfw: false },
+    VideoPreset { name: "Nature", about: "wildlife and landscapes", tone: "Make a calm, vivid nature film of this idea, true to how the animals, weather and light really look", acts: "nature_acts", places: "nature_places", shots: "nature_shots", looks: "nature_looks", moods: "nature_moods", script: false, nsfw: false },
+    VideoPreset { name: "Sci-Fi", about: "the future and other worlds", tone: "Make a sleek, believable science-fiction scene of this idea", acts: "scifi_acts", places: "scifi_places", shots: "scifi_shots", looks: "scifi_looks", moods: "scifi_moods", script: true, nsfw: false },
+    VideoPreset { name: "Fantasy", about: "magic, myths and quests", tone: "Make an epic, storybook fantasy scene of this idea, with magic that has weight and glows", acts: "fantasy_acts", places: "fantasy_places", shots: "fantasy_shots", looks: "fantasy_looks", moods: "fantasy_moods", script: true, nsfw: false },
+    VideoPreset { name: "Retro", about: "grainy 80s home video", tone: "Make a warm, grainy 1980s home-video clip of this idea, with bright colours, synth-era fashion and a playful mood", acts: "retro_acts", places: "retro_places", shots: "retro_shots", looks: "retro_looks", moods: "retro_moods", script: true, nsfw: false },
+    VideoPreset { name: "Comedy", about: "funny, light-hearted clips", tone: "Make a funny, light-hearted scene of this idea, with a clear joke, physical comedy, good timing and expressive faces", acts: "comedy_acts", places: "comedy_places", shots: "comedy_shots", looks: "comedy_looks", moods: "comedy_moods", script: true, nsfw: false },
 ];
 
 /// A random video idea of the VIDEO pane: what happens, where, how it is filmed, the look
@@ -357,7 +362,7 @@ fn video_words_for(len: VideoLength) -> (usize, usize) {
 fn video_duration_note(len: VideoLength) -> String {
     if len.long {
         format!(
-            "This is a long video of about {:.0} seconds, made in {} joined parts of about five seconds that flow on as one continuous take. Plan the whole arc across those parts: an opening that establishes the subject and place, a build with small developments, a turn or surprise, and a payoff with a settling reaction. Each part must add something new and feel different from the one before; a longer video does more, not the same thing repeated. ",
+            "This is a long video of about {:.0} seconds, made in {} joined parts of about five seconds that flow on as one continuous take. Plan the whole arc across those parts: an opening that establishes the subject and place, a build with small developments, a turn or surprise, and a payoff with a settling reaction. Write one beat for each part, in order. Each part must add something new and feel different from the one before; a longer video does more, not the same thing repeated. ",
             len.seconds, len.clips
         )
     } else if len.seconds <= 6.0 {
@@ -371,6 +376,9 @@ fn video_duration_note(len: VideoLength) -> String {
 
 #[derive(Clone)]
 enum PlanStep {
+    /// The writer is drafting the short English scene script that the video prompt is built
+    /// from. The brief is kept for the later passes.
+    Script { fallback: String, brief: String },
     /// The writer is planning the video prompt; this is used if it writes nothing. The brief is
     /// kept for the writer's second pass, which writes the opening frame's still prompt.
     Planning { fallback: String, brief: String },
@@ -599,6 +607,8 @@ pub struct App {
     clips: Option<(usize, usize)>,
     /// A video being made from the VIDEO pane: plan, first frame, then the video.
     video_plan: Option<VideoPlan>,
+    /// The last English scene script written for a random video, to read in the VIDEO pane.
+    last_video_script: Option<String>,
     /// The VIDEO pane's random idea: action, place, camera and look.
     video_idea: VideoIdea,
     /// Stop was pressed and the work has not wound down yet: shown at once, so the button
@@ -711,6 +721,7 @@ impl App {
             video_sized: false,
             clips: None,
             video_plan: None,
+            last_video_script: None,
             video_idea: VideoIdea { action: String::new(), place: String::new(), shot: String::new(), look: String::new(), mood: String::new() },
             stopping: false,
             review: None,
@@ -1720,16 +1731,34 @@ impl App {
         self.lists.draw_where(name, new_seed(), fits).unwrap_or_default()
     }
 
-    /// Throws the dice for the whole random video idea: action, place, camera, look and mood.
-    /// The place is drawn to suit the action (a pond for ducks, a river for salmon).
-    fn roll_video_idea(&mut self) {
+    /// One throw of the dice for the whole idea: action, place, camera, look and mood. The
+    /// place is drawn to suit the action (a pond for ducks, a river for salmon).
+    fn roll_video_idea_once(&mut self) -> VideoIdea {
         let preset = self.video_preset();
         let action = self.draw_video_list(preset.acts);
-        self.video_idea.action = action.clone();
-        self.video_idea.place = self.draw_video_list_fitting(preset.places, |p| video_parts_fit(preset, &action, p));
-        self.video_idea.shot = self.draw_video_list(preset.shots);
-        self.video_idea.look = self.draw_video_list(preset.looks);
-        self.video_idea.mood = self.draw_video_list(preset.moods);
+        let place = self.draw_video_list_fitting(preset.places, |p| video_parts_fit(preset, &action, p));
+        VideoIdea {
+            action,
+            place,
+            shot: self.draw_video_list(preset.shots),
+            look: self.draw_video_list(preset.looks),
+            mood: self.draw_video_list(preset.moods),
+        }
+    }
+
+    /// Throws the dice for the whole random video idea, avoiding the combinations made lately
+    /// so each roll is a fresh idea.
+    fn roll_video_idea(&mut self) {
+        let recent = self.settings.video_recent.clone();
+        let mut idea = self.roll_video_idea_once();
+        for _ in 0..12 {
+            let signature = idea.words().to_lowercase();
+            if !recent.iter().any(|r| *r == signature) {
+                break;
+            }
+            idea = self.roll_video_idea_once();
+        }
+        self.video_idea = idea;
     }
 
     /// Throws the dice for one part of the idea: 0 action, 1 place, 2 camera, 3 look, 4 mood.
@@ -1855,6 +1884,16 @@ impl App {
             self.notice = Some("Planning the prompt needs a model that writes, such as the Krea 2 text encoder.".into());
             return;
         };
+        // Remembered, so the next roll avoids this combination and gives a fresh idea.
+        let signature = idea.words().to_lowercase();
+        if !self.settings.video_recent.iter().any(|r| *r == signature) {
+            self.settings.video_recent.push(signature);
+            let extra = self.settings.video_recent.len().saturating_sub(30);
+            if extra > 0 {
+                self.settings.video_recent.drain(0..extra);
+            }
+            self.save_settings();
+        }
         // A random Archetype/Cosplay choice rolls a fresh costume from its group before each
         // video, as it does before each picture. A specific costume stays exactly as chosen.
         let own_is_random = self.settings.character.outfit.as_ref().is_some_and(Outfit::is_any);
@@ -1947,8 +1986,15 @@ impl App {
         );
         let what = matched.clone().or_else(|| self.settings.h3_video_lora.as_ref().map(|p| models::name(p))).unwrap_or_else(|| idea.action.clone());
         let what = if what.trim().is_empty() { "the idea".to_string() } else { what };
-        let (task, words) = self.video_writing_plan(len);
-        self.video_plan = Some(VideoPlan { what, previous: self.prompt.clone(), step: PlanStep::Planning { fallback, brief: brief.clone() } });
+        // Character-driven presets first get a short English scene script from the writer;
+        // Cinematic and Nature keep the direct director staging without a literal script.
+        let (first_step, task, words) = if self.video_preset().script {
+            (PlanStep::Script { fallback, brief: brief.clone() }, krea2::write::video_script_task().to_string(), (120, 180))
+        } else {
+            let (task, words) = self.video_writing_plan(len);
+            (PlanStep::Planning { fallback, brief: brief.clone() }, task, words)
+        };
+        self.video_plan = Some(VideoPlan { what, previous: self.prompt.clone(), step: first_step });
         self.stage = Stage::Writing;
         self.idea = None;
         self.for_studio = false;
@@ -1958,6 +2004,50 @@ impl App {
             task: Some(task),
             words,
             idea: words::plain(&brief),
+            avoid: String::new(),
+            more: String::new(),
+            reference: None,
+            seed: new_seed().into(),
+        });
+    }
+
+    /// The writer has finished the short English scene script. Keep it, then have the writer
+    /// turn it into the single flowing video prompt, following its beats, camera, light and
+    /// sound faithfully.
+    fn prompt_from_script(&mut self, written: String) {
+        let Some(mut plan) = self.video_plan.take() else { return };
+        let PlanStep::Script { fallback, brief } = plan.step.clone() else {
+            self.video_plan = Some(plan);
+            return;
+        };
+        let script = written.trim().to_string();
+        if !script.is_empty() {
+            store::log(&format!("\nvideo scene script:\n{script}"));
+            self.last_video_script = Some(script.clone());
+        }
+        let Some(text_encoder) = self.writer().cloned() else {
+            self.prompt = plan.previous;
+            self.notice = Some("Planning the prompt needs a model that writes, such as the Krea 2 text encoder.".into());
+            self.stage = Stage::Idle;
+            return;
+        };
+        let with_script = if script.is_empty() {
+            brief
+        } else {
+            format!(
+                "{brief}\n\nThe director's script for this scene. Follow it faithfully, keeping every concrete detail, beat, camera choice, light and sound; turn it into the single flowing video prompt without copying its labels:\n{script}"
+            )
+        };
+        let len = self.planned_video_length();
+        let (task, words) = self.video_writing_plan(len);
+        plan.step = PlanStep::Planning { fallback, brief: with_script.clone() };
+        self.video_plan = Some(plan);
+        self.stage = Stage::Writing;
+        self.worker.start_job(Job::Enhance {
+            text_encoder,
+            task: Some(task),
+            words,
+            idea: words::plain(&with_script),
             avoid: String::new(),
             more: String::new(),
             reference: None,
@@ -2136,7 +2226,7 @@ impl App {
 
         ui.label(RichText::new("RANDOM VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls a random scene from the chosen preset (NSFW is the adult, explicit one): one clear action, a place that belongs with it, a camera, light and mood. The writer stages it as a director would, with your Character as its subject and a fresh outfit fitted to the scene, draws the opening frame with Krea 2 and the picture LoRA you pick, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
+        ui.label(theme::muted("Rolls a fresh random scene from the chosen preset (NSFW is the adult, explicit one): one clear action, a place that belongs with it, a camera, light and mood. For character presets the writer first drafts a short English scene script, then turns it into the video prompt; Cinematic and Nature are staged straight from the idea. Your Character is the subject with a fresh outfit fitted to the scene; Krea 2 draws the opening frame with the picture LoRA you pick, then the video is made with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
         line(ui, "Preset", |ui| {
             let button = dropdown(ui, preset.name, theme::TEXT).on_hover_text("The kind of random scene the pane rolls. NSFW is the adult, explicit preset; the others are general: Cinematic stories, Everyday slice of life, Adventure, Nature, Sci-Fi, Fantasy, Retro and Comedy. Each rolls from its own lists.");
             egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
@@ -2197,6 +2287,7 @@ impl App {
         if let Some(plan) = &self.video_plan {
             ui.add_space(6.0);
             let what = match &plan.step {
+                PlanStep::Script { .. } => "writing the scene script…",
                 PlanStep::Planning { .. } => "writing the prompt…",
                 PlanStep::OpeningFrame { .. } => "describing the opening frame…",
                 PlanStep::FirstFrame { .. } => "drawing the first frame…",
@@ -2205,6 +2296,12 @@ impl App {
         } else if !idle {
             ui.add_space(6.0);
             ui.label(theme::muted("Working…"));
+        }
+        if let Some(script) = self.last_video_script.clone() {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(theme::muted("Last scene script")).id_salt("video script").show(ui, |ui| {
+                ui.label(theme::muted(script));
+            });
         }
         ui.add_space(6.0);
         ui.separator();
@@ -4618,8 +4715,9 @@ impl App {
                 News::Prompt(text, false) => self.prompt = text,
                 News::Prompt(text, true) => {
                     match self.video_plan.as_ref().map(|p| &p.step) {
-                        // The video prompt is written: the writer describes the opening frame
-                        // from it next, then the picture model draws that frame.
+                        // The scene script is written: the writer turns it into the video prompt
+                        // next, then describes the opening frame, then the picture is drawn.
+                        Some(PlanStep::Script { .. }) => self.prompt_from_script(text),
                         Some(PlanStep::Planning { .. }) => self.plan_opening_frame(text),
                         Some(PlanStep::OpeningFrame { .. }) => self.first_frame_for_plan(text),
                         _ => {

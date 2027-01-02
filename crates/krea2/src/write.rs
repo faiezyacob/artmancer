@@ -27,6 +27,8 @@ pub const TASK_PLACE: &str = include_str!("../assets/enhance-place.txt");
 pub const TASK_VIDEO: &str = include_str!("../assets/enhance-video.txt");
 /// Our own: the instructions for the still opening frame of a video, drawn by the picture model.
 pub const TASK_OPENING: &str = include_str!("../assets/enhance-opening.txt");
+/// Our own: the instructions for the short English scene script planned before a video prompt.
+pub const TASK_VIDEO_SCRIPT: &str = include_str!("../assets/enhance-video-script.txt");
 const PROMPT_FIRST: &str = "\n\nTHE USER ALSO WROTE WHAT THEY WANT, AND THEIR WORDS COME FIRST. The subject, action, place and everything else in their words must be in your paragraph, exactly as they ask. Take only the look from the picture: its medium and style, its colours, its light and mood, and how it treats surfaces, faces and detail. Leave out the people and things in the picture that their words do not ask for.";
 const PICTURE_FIRST: &str = "\n\nTHE USER ALSO WROTE WHAT TO CHANGE, AND THE PICTURE COMES FIRST. Describe the picture as above, with the same subject, pose, clothing, setting, style and light, but work the change into it as if it had always been there. If their words say blonde hair and the hair in the picture is black, write blonde hair, and never mention the old colour.";
 
@@ -117,6 +119,11 @@ pub fn video_task_parts(text: &str, words: (usize, usize), parts: usize, part_se
 /// frame, with the same person, place, light, camera view and starting pose as the video.
 pub fn opening_task() -> &'static str {
     TASK_OPENING.trim_end()
+}
+
+/// The instructions for the short English scene script planned before the video prompt.
+pub fn video_script_task() -> &'static str {
+    TASK_VIDEO_SCRIPT.trim_end()
 }
 
 /// The instructions, the user's own or the built-in ones, then their words. The
