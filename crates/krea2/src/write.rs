@@ -104,7 +104,7 @@ pub fn video_task_parts(text: &str, words: (usize, usize), parts: usize, part_se
     let parts = parts.max(1);
     let marker = "Write ONE flowing paragraph of plain English, between 60 and 110 words, in ordinary sentences.";
     let format = format!(
-        "Write {parts} flowing paragraphs of plain English, one for each {part_seconds}-second part that carries straight on from the one before, separated by a line containing only ---. Each paragraph is between {least} and {most} words, in ordinary sentences, and ends on the moment the next part begins from."
+        "Write {parts} flowing paragraphs of plain English, one for each {part_seconds}-second part that carries straight on from the one before, separated by a line containing only ---. Each paragraph is between {least} and {most} words, in ordinary sentences, and ends on the moment the next part begins from. Each part must escalate: it moves the story to a new state (new position, new action, new consequence or reaction) and never repeats the previous part's gesture, pose or wording."
     );
     let text = text.trim_end();
     let base = if text.contains(marker) {
