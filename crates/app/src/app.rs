@@ -206,32 +206,36 @@ struct VideoPreset {
     places: &'static str,
     shots: &'static str,
     looks: &'static str,
+    moods: &'static str,
     nsfw: bool,
 }
 
-static VIDEO_PRESETS: [VideoPreset; 7] = [
-    VideoPreset { name: "NSFW", about: "adult, explicit", tone: "", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", nsfw: true },
-    VideoPreset { name: "Cinematic", about: "films with a story", tone: "Make an absorbing, cinematic and believable video of this idea", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", nsfw: false },
-    VideoPreset { name: "Nature", about: "wildlife and landscapes", tone: "Make a calm, vivid nature film of this idea, true to how the animals and light really look", acts: "nature_acts", places: "nature_places", shots: "video_shots", looks: "nature_looks", nsfw: false },
-    VideoPreset { name: "Sci-Fi", about: "the future and other worlds", tone: "Make a sleek, believable science-fiction film of this idea", acts: "scifi_acts", places: "scifi_places", shots: "video_shots", looks: "scifi_looks", nsfw: false },
-    VideoPreset { name: "Fantasy", about: "magic, myths and quests", tone: "Make an epic, storybook fantasy film of this idea, with magic that moves and glows", acts: "fantasy_acts", places: "fantasy_places", shots: "fantasy_shots", looks: "fantasy_looks", nsfw: false },
-    VideoPreset { name: "Retro", about: "grainy 80s home video", tone: "Make a warm, grainy 1980s home-video clip of this idea, with bright colours, synth-era fashion and a playful mood", acts: "retro_acts", places: "retro_places", shots: "retro_shots", looks: "retro_looks", nsfw: false },
-    VideoPreset { name: "Comedy", about: "funny, light-hearted clips", tone: "Make a funny, light-hearted video of this idea, with a clear joke, physical comedy, good timing and expressive faces", acts: "comedy_acts", places: "comedy_places", shots: "comedy_shots", looks: "comedy_looks", nsfw: false },
+static VIDEO_PRESETS: [VideoPreset; 9] = [
+    VideoPreset { name: "NSFW", about: "adult, explicit", tone: "", acts: "nsfw_acts", places: "nsfw_places", shots: "nsfw_shots", looks: "nsfw_looks", moods: "nsfw_moods", nsfw: true },
+    VideoPreset { name: "Cinematic", about: "films with a story", tone: "Make an absorbing, cinematic and believable short scene of this idea", acts: "video_acts", places: "video_places", shots: "video_shots", looks: "video_looks", moods: "video_moods", nsfw: false },
+    VideoPreset { name: "Everyday", about: "realistic slice-of-life moments", tone: "Make a warm, observant slice-of-life scene of this idea, as ordinary and real as a documentary", acts: "everyday_acts", places: "everyday_places", shots: "everyday_shots", looks: "everyday_looks", moods: "everyday_moods", nsfw: false },
+    VideoPreset { name: "Adventure", about: "outdoor journeys and action", tone: "Make a thrilling, grounded adventure scene of this idea, with real weight, effort and danger", acts: "adventure_acts", places: "adventure_places", shots: "adventure_shots", looks: "adventure_looks", moods: "adventure_moods", nsfw: false },
+    VideoPreset { name: "Nature", about: "wildlife and landscapes", tone: "Make a calm, vivid nature film of this idea, true to how the animals, weather and light really look", acts: "nature_acts", places: "nature_places", shots: "nature_shots", looks: "nature_looks", moods: "nature_moods", nsfw: false },
+    VideoPreset { name: "Sci-Fi", about: "the future and other worlds", tone: "Make a sleek, believable science-fiction scene of this idea", acts: "scifi_acts", places: "scifi_places", shots: "scifi_shots", looks: "scifi_looks", moods: "scifi_moods", nsfw: false },
+    VideoPreset { name: "Fantasy", about: "magic, myths and quests", tone: "Make an epic, storybook fantasy scene of this idea, with magic that has weight and glows", acts: "fantasy_acts", places: "fantasy_places", shots: "fantasy_shots", looks: "fantasy_looks", moods: "fantasy_moods", nsfw: false },
+    VideoPreset { name: "Retro", about: "grainy 80s home video", tone: "Make a warm, grainy 1980s home-video clip of this idea, with bright colours, synth-era fashion and a playful mood", acts: "retro_acts", places: "retro_places", shots: "retro_shots", looks: "retro_looks", moods: "retro_moods", nsfw: false },
+    VideoPreset { name: "Comedy", about: "funny, light-hearted clips", tone: "Make a funny, light-hearted scene of this idea, with a clear joke, physical comedy, good timing and expressive faces", acts: "comedy_acts", places: "comedy_places", shots: "comedy_shots", looks: "comedy_looks", moods: "comedy_moods", nsfw: false },
 ];
 
-/// A random video idea of the VIDEO pane: what happens, where, how it is filmed and the
-/// look. Each part comes from a list of the chosen preset (the nsfw_* lists for NSFW), which
-/// can be edited in Settings, Lists.
+/// A random video idea of the VIDEO pane: what happens, where, how it is filmed, the look
+/// and the mood. Each part comes from a list of the chosen preset (the nsfw_* lists for
+/// NSFW), which can be edited in Settings, Lists.
 #[derive(Clone, PartialEq)]
 struct VideoIdea {
     action: String,
     place: String,
     shot: String,
     look: String,
+    mood: String,
 }
 
 impl VideoIdea {
-    /// The idea in a phrase: what happens, where, how it is filmed and the look.
+    /// The idea in a phrase: what happens, where, how it is filmed, the look and the mood.
     fn words(&self) -> String {
         let mut words = String::new();
         let mut add = |part: &str, before: &str| {
@@ -249,12 +253,76 @@ impl VideoIdea {
         add(&self.place, "in ");
         add(&self.shot, "filmed as ");
         add(&self.look, "with ");
+        add(&self.mood, "in a ");
+        if !self.mood.trim().is_empty() {
+            words.push_str(" mood");
+        }
         words
     }
 
     fn empty(&self) -> bool {
-        self.action.is_empty() && self.place.is_empty() && self.shot.is_empty() && self.look.is_empty()
+        self.action.is_empty() && self.place.is_empty() && self.shot.is_empty() && self.look.is_empty() && self.mood.is_empty()
     }
+}
+
+/// For the Nature preset: the kind of place an action needs, from the words of the action.
+/// `None` for weather and light moments that any natural place can show. Used so an owl does
+/// not end up on a coral reef or a whale in a pine forest.
+fn nature_wants(action: &str) -> Option<&'static [&'static str]> {
+    let a = action.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| a.contains(w));
+    if has(&["dolphin", "whale", "jellyfish", "sea turtle"]) {
+        return Some(&["sea", "ocean", "coast", "lagoon", "reef", "coral"]);
+    }
+    if has(&["snow", "penguin", "leopard"]) {
+        return Some(&["snow", "frozen", "ice"]);
+    }
+    if has(&["salmon", "river", "stream", "waterfall", "beaver"]) {
+        return Some(&["river", "stream", "waterfall", "pond", "lake"]);
+    }
+    if has(&["pond", "duck", "frog", "lily", "marsh", "reeds", "heron", "crane", "swallow"]) {
+        return Some(&["pond", "lake", "marsh", "reeds", "river", "stream", "lagoon"]);
+    }
+    if has(&["canyon", "hawk"]) {
+        return Some(&["canyon", "mountain", "cliff", "ridge"]);
+    }
+    if has(&["savanna", "lion", "horse", "plain"]) {
+        return Some(&["savanna", "grass", "plain"]);
+    }
+    if has(&["butterfly", "meadow", "tortoise", "hare", "fawn", "wildflower"]) {
+        return Some(&["meadow", "wildflower", "field", "lavender", "grass", "frost"]);
+    }
+    if has(&["forest", "deer", "squirrel", "bear", "owl", "moth", "acorn", "branch", "wood"]) {
+        return Some(&["forest", "wood", "grove", "bamboo", "cherry", "orchard", "clearing"]);
+    }
+    None
+}
+
+/// Whether an action and a place can go together in a preset. Pairs that would be out of
+/// place, such as a water act in a dry place, are refused for the rolls; anything else is fine.
+fn video_parts_fit(preset: &VideoPreset, action: &str, place: &str) -> bool {
+    if action.trim().is_empty() || place.trim().is_empty() {
+        return true;
+    }
+    if preset.nsfw {
+        let a = action.to_lowercase();
+        let p = place.to_lowercase();
+        if a.contains("hot tub") {
+            return p.contains("hot tub");
+        }
+        if a.contains("shower") {
+            return p.contains("shower") || p.contains("bath") || p.contains("pool");
+        }
+        if a.contains("mirror") {
+            return p.contains("mirror") || p.contains("bathroom") || p.contains("dressing") || p.contains("changing");
+        }
+    }
+    if preset.name == "Nature" {
+        let Some(wants) = nature_wants(action) else { return true };
+        let p = place.to_lowercase();
+        return wants.iter().any(|w| p.contains(w));
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -599,7 +667,7 @@ impl App {
             video_sized: false,
             clips: None,
             video_plan: None,
-            video_idea: VideoIdea { action: String::new(), place: String::new(), shot: String::new(), look: String::new() },
+            video_idea: VideoIdea { action: String::new(), place: String::new(), shot: String::new(), look: String::new(), mood: String::new() },
             stopping: false,
             review: None,
         };
@@ -1575,25 +1643,47 @@ impl App {
         VIDEO_PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(wanted)).unwrap_or(&VIDEO_PRESETS[0])
     }
 
-    /// Throws the dice for the whole random video idea: action, place, camera and look.
-    fn roll_video_idea(&mut self) {
-        let preset = self.video_preset();
-        self.video_idea.action = self.draw_video_list(preset.acts);
-        self.video_idea.place = self.draw_video_list(preset.places);
-        self.video_idea.shot = self.draw_video_list(preset.shots);
-        self.video_idea.look = self.draw_video_list(preset.looks);
+    /// A part of the idea that fits the one it goes with: for Nature, where the animal or the
+    /// weather can really be; for the others, any entry.
+    fn draw_video_list_fitting(&mut self, name: &str, fits: impl Fn(&str) -> bool) -> String {
+        self.lists.draw_where(name, new_seed(), fits).unwrap_or_default()
     }
 
-    /// Throws the dice for one part of the idea: 0 action, 1 place, 2 camera, 3 look.
+    /// Throws the dice for the whole random video idea: action, place, camera, look and mood.
+    /// The place is drawn to suit the action (a pond for ducks, a river for salmon).
+    fn roll_video_idea(&mut self) {
+        let preset = self.video_preset();
+        let action = self.draw_video_list(preset.acts);
+        self.video_idea.action = action.clone();
+        self.video_idea.place = self.draw_video_list_fitting(preset.places, |p| video_parts_fit(preset, &action, p));
+        self.video_idea.shot = self.draw_video_list(preset.shots);
+        self.video_idea.look = self.draw_video_list(preset.looks);
+        self.video_idea.mood = self.draw_video_list(preset.moods);
+    }
+
+    /// Throws the dice for one part of the idea: 0 action, 1 place, 2 camera, 3 look, 4 mood.
+    /// The action and the place are drawn to fit each other.
     fn roll_video_part(&mut self, part: usize) {
         let preset = self.video_preset();
-        let list = [preset.acts, preset.places, preset.shots, preset.looks][part.min(3)];
-        let drawn = self.draw_video_list(list);
+        let drawn = match part {
+            0 => {
+                let place = self.video_idea.place.clone();
+                self.draw_video_list_fitting(preset.acts, |a| video_parts_fit(preset, a, &place))
+            }
+            1 => {
+                let action = self.video_idea.action.clone();
+                self.draw_video_list_fitting(preset.places, |p| video_parts_fit(preset, &action, p))
+            }
+            2 => self.draw_video_list(preset.shots),
+            3 => self.draw_video_list(preset.looks),
+            _ => self.draw_video_list(preset.moods),
+        };
         match part {
             0 => self.video_idea.action = drawn,
             1 => self.video_idea.place = drawn,
             2 => self.video_idea.shot = drawn,
-            _ => self.video_idea.look = drawn,
+            3 => self.video_idea.look = drawn,
+            _ => self.video_idea.mood = drawn,
         }
     }
 
@@ -1725,6 +1815,11 @@ impl App {
         if !own.trim().is_empty() {
             brief.push_str(&format!("The idea: {}. ", own.trim()));
         }
+        // How a director stages one short scene: a clear beat, motivated movement, a camera
+        // and light that belong to the place, and real-world physics.
+        brief.push_str("Stage this as a director stages one short scene. Give the action one clear intention and one visible result: a beginning, a turn and an end, with weight, balance, contact and consequence in every movement. Establish where the subject is and what is around them in the first sentence, and keep their position, screen direction and the space consistent to the last frame. ");
+        brief.push_str("Use only the light this place would really have (from a window, lamp, fire, sign, screen or the sky) and keep its direction and shadows consistent. Let the mood shape the pacing, faces and light without naming it as a label. If the rolled camera, look or mood pulls against the action or place, bend the camera, look or mood to fit them; keep the action and place, and never mix contradictory time, weather, light or location. ");
+        brief.push_str("Build the sound from the place's own ambience and the sounds the action makes. Everything obeys ordinary physics, and the subject stays the same person, in the same clothes, with the same light, from the first frame to the last. ");
         let mut concepts: Vec<String> = Vec::new();
         for (p, s) in &self.settings.h3_loras {
             if *s > 0.0 {
@@ -1751,7 +1846,7 @@ impl App {
         if chose_outfit {
             brief.push_str("The subject's outfit is the one in the subject description: keep those garments and colours exactly, and state them in the second sentence. ");
         } else {
-            brief.push_str("Choose the subject's outfit yourself, as a real person would wear it in this place while doing this action from this starting pose, and state it in the second sentence. The clothes in the subject description are only a suggestion: use garments, colours and accessories that suit the scene. ");
+            brief.push_str("Choose the subject's outfit yourself, as a real person would dress in this place while doing this action from this starting pose: everyday fabric and fit, with footwear and layers that suit the ground and the weather, and state it in the second sentence. The clothes in the subject description are only a suggestion: use garments, colours and accessories that suit the scene. ");
         }
         brief.push_str("Keep the subject's face, hair, age and body as described. ");
         // The preset sets what kind of video it is: NSFW is the adult, explicit one; the others
@@ -1953,9 +2048,9 @@ impl App {
 
         ui.label(RichText::new("RANDOM VIDEO").font(theme::black(20.0)));
         ui.add_space(4.0);
-        ui.label(theme::muted("Rolls a random idea from the chosen preset (NSFW is the adult, explicit one), plans the prompt with your Character as its subject (a fresh outfit each clip, fitted to the scene), draws the opening frame with Krea 2 and the picture LoRA you pick, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
+        ui.label(theme::muted("Rolls a random scene from the chosen preset (NSFW is the adult, explicit one): one clear action, a place that belongs with it, a camera, light and mood. The writer stages it as a director would, with your Character as its subject and a fresh outfit fitted to the scene, draws the opening frame with Krea 2 and the picture LoRA you pick, then makes the video with your video model and LoRA. With the prompt box empty, Generate makes the idea shown here; with words in it, Generate makes your video as always."));
         line(ui, "Preset", |ui| {
-            let button = dropdown(ui, preset.name, theme::TEXT).on_hover_text("The kind of random video the pane rolls: NSFW is the adult, explicit preset; Cinematic, Nature and Sci-Fi are general videos. Each preset rolls from its own lists.");
+            let button = dropdown(ui, preset.name, theme::TEXT).on_hover_text("The kind of random scene the pane rolls. NSFW is the adult, explicit preset; the others are general: Cinematic stories, Everyday slice of life, Adventure, Nature, Sci-Fi, Fantasy, Retro and Comedy. Each rolls from its own lists.");
             egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_START).gap(4.0).show(|ui| {
                 ui.set_width(360.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -2004,7 +2099,7 @@ impl App {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if action(ui, &icons::SHUFFLE, "New idea", idle).on_hover_text("Rolls a new action, place, camera and look without making it yet").clicked() {
+            if action(ui, &icons::SHUFFLE, "New idea", idle).on_hover_text("Rolls a new action, place, camera, look and mood without making it yet").clicked() {
                 roll_all = true;
             }
             if action(ui, &icons::PLAY, "Make this idea", idle).on_hover_text("Makes the video from the idea shown here").clicked() {
@@ -2028,14 +2123,15 @@ impl App {
         ui.add_space(4.0);
 
         // Each part of the idea: a dice for another one, and a menu of all entries.
-        let lists = [("Action", preset.acts), ("Place", preset.places), ("Camera", preset.shots), ("Look", preset.looks)];
+        let lists = [("Action", preset.acts), ("Place", preset.places), ("Camera", preset.shots), ("Look", preset.looks), ("Mood", preset.moods)];
         for (i, (label, list)) in lists.into_iter().enumerate() {
             let entries = self.video_list_entries(list);
             let value = match i {
                 0 => &mut idea.action,
                 1 => &mut idea.place,
                 2 => &mut idea.shot,
-                _ => &mut idea.look,
+                3 => &mut idea.look,
+                _ => &mut idea.mood,
             };
             line(ui, label, |ui| {
                 ui.horizontal(|ui| {

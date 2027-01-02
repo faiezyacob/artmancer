@@ -11,10 +11,13 @@ const DEEPEST: usize = 8;
 
 static BUILT_IN: LazyLock<Vec<(&str, Vec<&str>)>> = LazyLock::new(|| {
     let mut all: Vec<(&str, Vec<&str>)> = Vec::new();
-    for line in include_str!("../assets/lists.txt").lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            Some(name) => all.push((name, Vec::new())),
-            None => all.last_mut().expect("starts with a name").1.push(line),
+    // The picture lists are one file, the video pane's presets another.
+    for source in [include_str!("../assets/lists.txt"), include_str!("../assets/video_lists.txt")] {
+        for line in source.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                Some(name) => all.push((name, Vec::new())),
+                None => all.last_mut().expect("starts with a name").1.push(line),
+            }
         }
     }
     all
@@ -122,6 +125,23 @@ impl Lists {
         }
         self.read();
         Ok(())
+    }
+
+    /// One entry of a list, from those for which `fits` is true; when none are, any entry.
+    /// Like `draw`, it remembers what was picked so the same entry does not come twice before
+    /// all have had their turn. `None` when there is no such list or it is empty.
+    pub fn draw_where(&mut self, name: &str, seed: u32, fits: impl Fn(&str) -> bool) -> Option<String> {
+        let own = self.own.iter().find(|o| same(&o.name, name)).map(|o| entries(&o.text));
+        let lines = own.or_else(|| built_in(name).map(<[&str]>::to_vec))?;
+        let choices: Vec<String> = lines.into_iter().map(|l| weightless(l).to_string()).collect();
+        if choices.is_empty() {
+            return None;
+        }
+        let allowed: Vec<String> = choices.iter().filter(|c| fits(c)).cloned().collect();
+        let choices = if allowed.is_empty() { choices } else { allowed };
+        let mut dice = u64::from(seed);
+        let chosen = self.pick(&name.to_lowercase(), &choices, &[], &mut dice);
+        Some(self.draw(&chosen, seed).map_or(chosen, |d| d.text))
     }
 
     /// Fills a line in without remembering what was picked. A list that is not there leaves
@@ -438,6 +458,18 @@ mod tests {
         }
         assert_eq!(proper(" __my: hats__ "), "my- hats");
         assert_eq!(proper("../../x"), "--/--/x");
+    }
+
+    #[test]
+    fn draws_only_what_fits_when_asked() {
+        let mut l = Lists::default();
+        for seed in 0..12 {
+            assert_eq!(l.draw_where("animals", seed, |s| s == "owl").as_deref(), Some("owl"));
+        }
+        // Nothing fits: any entry is drawn, rather than nothing.
+        let any = l.draw_where("animals", 1, |_| false).unwrap();
+        assert!(!any.is_empty());
+        assert_eq!(l.draw_where("no such list", 1, |_| true), None);
     }
 
     #[test]
