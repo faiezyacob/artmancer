@@ -1913,10 +1913,11 @@ impl App {
         if !concepts.is_empty() {
             brief.push_str(&format!("The video LoRA is for this: {}. ", concepts.join("; ")));
         }
-        // The outfit is rolled for this video, but the scene decides what fits it.
-        // The outfit: the user's own choice in the Character panel is kept; otherwise the writer
-        // chooses one that suits the place, the action and the starting pose.
-        let chose_outfit = self.settings.character.outfit.as_ref().is_some_and(|o| !o.is_any())
+        // The outfit: a selected Archetype/Cosplay outfit is kept, including the costume a
+        // random group has just rolled (its name is what the Character panel shows); so are
+        // clothes fixed by hand. Only when nothing is selected does the writer choose an
+        // outfit that suits the place, the action and the starting pose.
+        let chose_outfit = self.settings.character.outfit.is_some()
             || self.settings.character.order.picks.iter().any(|(k, v)| crate::person::wears(k) && matches!(v, character::Pick::Fixed(_)));
         if chose_outfit {
             brief.push_str("The subject's outfit is the one in the subject description: keep those garments and colours exactly, and state them in the second sentence. ");
