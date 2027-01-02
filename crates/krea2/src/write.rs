@@ -93,6 +93,26 @@ pub fn video_task(text: &str, words: (usize, usize)) -> String {
     sized(text, words)
 }
 
+/// The instructions for a long video made in joined parts: one flowing paragraph per part,
+/// separated by a line containing only `---`, each part of `part_seconds` seconds. Where the
+/// built-in instructions ask for one paragraph, that line is replaced; custom instructions
+/// get the format added at the end.
+pub fn video_task_parts(text: &str, words: (usize, usize), parts: usize, part_seconds: u32) -> String {
+    let (least, most) = words;
+    let parts = parts.max(1);
+    let marker = "Write ONE flowing paragraph of plain English, between 60 and 110 words, in ordinary sentences.";
+    let format = format!(
+        "Write {parts} flowing paragraphs of plain English, one for each {part_seconds}-second part that carries straight on from the one before, separated by a line containing only ---. Each paragraph is between {least} and {most} words, in ordinary sentences, and ends on the moment the next part begins from."
+    );
+    let text = text.trim_end();
+    let base = if text.contains(marker) {
+        text.replace(marker, &format)
+    } else {
+        format!("{text}\n\nTHIS IS A LONG VIDEO IN {parts} JOINED PARTS: {format} No part may have a title, label or closing remark.")
+    };
+    sized(&base, words)
+}
+
 /// The instructions for the still opening frame of a video: only what is visible in the first
 /// frame, with the same person, place, light, camera view and starting pose as the video.
 pub fn opening_task() -> &'static str {
@@ -121,8 +141,9 @@ fn request(own: Option<&str>, words: (usize, usize), idea: &str, first: Option<F
 }
 
 /// Tokens it may write: about what the image model reads of a prompt. The built-in
-/// instructions ask for much less, the user's own may ask for more.
-const MOST: usize = 500;
+/// instructions ask for much less, the user's own may ask for more; a long video in joined
+/// parts needs room for one paragraph per part.
+const MOST: usize = 800;
 
 /// A model that goes on with a text.
 pub trait Mind {
@@ -391,6 +412,18 @@ mod tests {
             assert!(!long.contains("110") && !long.contains("60") && long.contains("Use the length"));
         }
         assert_eq!(super::request(Some("Mine, 60 words."), (150, 250), "a cat", None), "Mine, 60 words.\na cat");
+    }
+
+    #[test]
+    fn a_long_video_asks_for_one_paragraph_per_part() {
+        let task = video_task_parts(TASK_VIDEO, (50, 70), 4, 5);
+        assert!(task.contains("Write 4 flowing paragraphs"));
+        assert!(task.contains("between 50 and 70 words"));
+        assert!(task.contains("---"));
+        assert!(!task.contains("Write ONE flowing paragraph"));
+        // A custom task that says nothing of one paragraph still learns the format.
+        let custom = video_task_parts("My own instructions.", (50, 70), 3, 5);
+        assert!(custom.contains("LONG VIDEO IN 3 JOINED PARTS") && custom.contains("between 50 and 70 words"));
     }
 
     #[test]

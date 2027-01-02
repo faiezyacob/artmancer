@@ -325,6 +325,50 @@ fn video_parts_fit(preset: &VideoPreset, action: &str, place: &str) -> bool {
     true
 }
 
+/// How long the video being planned will be: for a single clip its seconds and one part; for
+/// LongTake the whole seconds and how many joined parts it is made in.
+#[derive(Clone, Copy)]
+struct VideoLength {
+    seconds: f32,
+    clips: usize,
+    long: bool,
+}
+
+/// How many words the video prompt gets for its length: a short clip stays focused, a longer
+/// one has room for more beats, detail and reactions, so longer videos do more.
+fn video_words_for(len: VideoLength) -> (usize, usize) {
+    if len.long {
+        match len.clips {
+            0..=4 => (55, 80),
+            5..=6 => (50, 70),
+            7..=9 => (40, 55),
+            _ => (32, 45),
+        }
+    } else if len.seconds <= 6.0 {
+        (75, 110)
+    } else if len.seconds <= 11.0 {
+        (115, 165)
+    } else {
+        (155, 220)
+    }
+}
+
+/// What the writer is told about how long the video lasts and how much should happen in it.
+fn video_duration_note(len: VideoLength) -> String {
+    if len.long {
+        format!(
+            "This is a long video of about {:.0} seconds, made in {} joined parts of about five seconds that flow on as one continuous take. Plan the whole arc across those parts: an opening that establishes the subject and place, a build with small developments, a turn or surprise, and a payoff with a settling reaction. Each part must add something new and feel different from the one before; a longer video does more, not the same thing repeated. ",
+            len.seconds, len.clips
+        )
+    } else if len.seconds <= 6.0 {
+        "This clip lasts about 5 seconds. Build one clear action in two beats: the start and the response, with a small human pause and a reaction that lands. Use the whole time, and make every moment particular to this person and place. ".to_string()
+    } else if len.seconds <= 11.0 {
+        "This clip lasts about 10 seconds. Build three connected beats: the opening moment that establishes the subject and place, the action with its small obstacle or change, and the reaction or result that settles. Let each beat grow out of the one before and fill the whole time; longer than a quick clip, it can hold pauses, glances and small secondary motions. ".to_string()
+    } else {
+        "This clip lasts about 15 seconds. Build four connected beats: an opening state, a deepening action, a turn or surprise, and a reaction or payoff at the end. Fill the whole time with small secondary motions, glances, breath, shifting light and passing life in the background, keeping the same event and people; let the last moment feel different from the first and give the ending a moment to settle. ".to_string()
+    }
+}
+
 #[derive(Clone)]
 enum PlanStep {
     /// The writer is planning the video prompt; this is used if it writes nothing. The brief is
@@ -1454,6 +1498,33 @@ impl App {
         self.settings.h3_long_seconds.filter(|s| minimax_h3::longtake::LONG_SECONDS.contains(s)).unwrap_or(minimax_h3::longtake::LONG_SECONDS[0])
     }
 
+    /// The length the next video will have, as the prompt writer needs to know it: the same
+    /// choice `generate_video` uses.
+    fn planned_video_length(&self) -> VideoLength {
+        if self.zen() {
+            return VideoLength { seconds: video::seconds(video::USUAL_FRAMES), clips: 1, long: false };
+        }
+        if self.settings.h3_long {
+            let seconds = self.h3_long_seconds();
+            let clips = minimax_h3::longtake::clip_count(seconds).max(1);
+            return VideoLength { seconds: seconds as f32, clips, long: true };
+        }
+        let frames = self.h3_frames();
+        VideoLength { seconds: video::seconds(frames), clips: 1, long: false }
+    }
+
+    /// The writer's task and word range for a video of this length. Longer clips get more
+    /// words and more beats; LongTake gets one paragraph for each joined part.
+    fn video_writing_plan(&self, len: VideoLength) -> (String, (usize, usize)) {
+        let words = video_words_for(len);
+        let task = if len.long {
+            krea2::write::video_task_parts(self.video_task_text(), words, len.clips, 5)
+        } else {
+            krea2::write::video_task(self.video_task_text(), words)
+        };
+        (task, words)
+    }
+
     /// Makes a video with MiniMax H3 instead of a picture.
     fn generate_video(&mut self) {
         self.notice = None;
@@ -1815,11 +1886,15 @@ impl App {
         if !own.trim().is_empty() {
             brief.push_str(&format!("The idea: {}. ", own.trim()));
         }
+        let len = self.planned_video_length();
         // How a director stages one short scene: a clear beat, motivated movement, a camera
         // and light that belong to the place, and real-world physics.
         brief.push_str("Stage this as a director stages one short scene. Give the action one clear intention and one visible result: a beginning, a turn and an end, with weight, balance, contact and consequence in every movement. Establish where the subject is and what is around them in the first sentence, and keep their position, screen direction and the space consistent to the last frame. ");
         brief.push_str("Use only the light this place would really have (from a window, lamp, fire, sign, screen or the sky) and keep its direction and shadows consistent. Let the mood shape the pacing, faces and light without naming it as a label. If the rolled camera, look or mood pulls against the action or place, bend the camera, look or mood to fit them; keep the action and place, and never mix contradictory time, weather, light or location. ");
-        brief.push_str("Build the sound from the place's own ambience and the sounds the action makes. Everything obeys ordinary physics, and the subject stays the same person, in the same clothes, with the same light, from the first frame to the last. ");
+        brief.push_str("Build the sound from the place's own ambience and the sounds the action makes, with the near sounds clear and the distant ones soft. Everything obeys ordinary physics, and the subject stays the same person, in the same clothes, with the same light, from the first frame to the last. ");
+        // Soul: a small human moment with a point of view, not a generic clip.
+        brief.push_str("Make this a small human moment with a point of view, not a generic stock clip. Show what the subject wants or notices through small physical choices: where their eyes go, a breath held or released, a hesitation, a change in their hands, a flicker of expression. Fill the shot with particular, ordinary details that belong to this place and this person, and let the light, sound and movement carry the feeling instead of naming it. The last moment should feel at least a little different from the first: something is noticed, decided, felt or changed. ");
+        brief.push_str(&video_duration_note(len));
         let mut concepts: Vec<String> = Vec::new();
         for (p, s) in &self.settings.h3_loras {
             if *s > 0.0 {
@@ -1857,12 +1932,13 @@ impl App {
             brief.push_str(&format!("{}. Describe what is seen and heard plainly and in detail. The subject is an adult. ", self.video_preset().tone));
         }
         let fallback = format!(
-            "One continuous live-action shot of {}{}.",
+            "One continuous live-action shot of {}{}. The moment builds in small, real movements and settles on a natural reaction.",
             if person.trim().is_empty() { "the subject".to_string() } else { person.trim().to_string() },
             if scene.trim().is_empty() { String::new() } else { format!(", {}", scene.trim()) },
         );
         let what = matched.clone().or_else(|| self.settings.h3_video_lora.as_ref().map(|p| models::name(p))).unwrap_or_else(|| idea.action.clone());
         let what = if what.trim().is_empty() { "the idea".to_string() } else { what };
+        let (task, words) = self.video_writing_plan(len);
         self.video_plan = Some(VideoPlan { what, previous: self.prompt.clone(), step: PlanStep::Planning { fallback, brief: brief.clone() } });
         self.stage = Stage::Writing;
         self.idea = None;
@@ -1870,8 +1946,8 @@ impl App {
         self.then_generate = false;
         self.worker.start_job(Job::Enhance {
             text_encoder,
-            task: Some(krea2::write::video_task(self.video_task_text(), self.settings.length.words())),
-            words: self.settings.length.words(),
+            task: Some(task),
+            words,
             idea: words::plain(&brief),
             avoid: String::new(),
             more: String::new(),
@@ -1906,7 +1982,10 @@ impl App {
         };
         self.video_plan = Some(plan);
         self.stage = Stage::Writing;
-        let idea = format!("{brief}\n\nThe video clip starts from this first frame. Its prompt:\n{video_prompt}");
+        // A long video's prompt has one paragraph per part: only the first part is the
+        // opening moment the still shows.
+        let opening = minimax_h3::longtake::split_prompt_blocks(&video_prompt).into_iter().next().unwrap_or_else(|| video_prompt.clone());
+        let idea = format!("{brief}\n\nThe video clip starts from this first frame. Its prompt:\n{opening}");
         self.worker.start_job(Job::Enhance {
             text_encoder,
             task: Some(krea2::write::opening_task().to_string()),
@@ -3855,11 +3934,20 @@ impl App {
                 self.references.first().filter(|_| self.refmod_pictures() == 0).map(|r| (r.file.clone(), first)),
             )
         };
+        // A video prompt knows how long the clip will be, so a longer one gets more beats and
+        // detail; picture prompts keep the length chosen for pictures.
+        let (task, prompt_words, idea) = if video {
+            let len = self.planned_video_length();
+            let (task, words) = self.video_writing_plan(len);
+            (Some(task), words, format!("{}\n\n{}", words::plain(&styled), video_duration_note(len)))
+        } else {
+            (self.task().map(String::from), self.settings.length.words(), words::plain(&styled))
+        };
         self.worker.start_job(Job::Enhance {
             text_encoder,
-            task: if video { Some(krea2::write::video_task(self.video_task_text(), self.settings.length.words())) } else { self.task().map(String::from) },
-            words: self.settings.length.words(),
-            idea: words::plain(&styled),
+            task,
+            words: prompt_words,
+            idea,
             avoid,
             more,
             reference,
